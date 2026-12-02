@@ -28,6 +28,7 @@ import android.webkit.MimeTypeMap
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -70,6 +71,8 @@ class MainActivity : Activity() {
     private lateinit var homeBox: LinearLayout
     private lateinit var tools: LinearLayout
     private val fileAdapter = FileAdapter()
+    private lateinit var frame: FrameLayout
+    private var viewer: ImageViewer? = null
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
@@ -103,6 +106,10 @@ class MainActivity : Activity() {
         statusTv = tv("", 11f, C.AMBER)
         head.addView(titleTv, lp(0, WRAP, 1f))
         head.addView(statusTv)
+        head.addView(
+            shockButton(this, "CFG", C.CYAN) { settingsDialog() },
+            lp(WRAP, WRAP).apply { leftMargin = dp(10) }
+        )
         root.addView(head)
         root.addView(divider())
 
@@ -160,7 +167,8 @@ class MainActivity : Activity() {
         }
         root.addView(tools)
 
-        setContentView(root)
+        frame = FrameLayout(this).apply { addView(root, FrameLayout.LayoutParams(MATCH, MATCH)) }
+        setContentView(frame)
 
         registerReceiver(receiver, IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -185,6 +193,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(receiver) } catch (e: Exception) { }
+        viewer?.close()
         val all = remotes.values.toList()
         Ops.exec.execute { all.forEach { try { it.close() } catch (e: Exception) { } } }
         super.onDestroy()
@@ -193,6 +202,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            viewer != null -> viewer?.close()
             sel.isNotEmpty() -> { sel.clear(); render() }
             fs != null && canUp() -> goUp()
             fs != null -> toHome()
@@ -296,6 +306,43 @@ class MainActivity : Activity() {
         "SD" -> C.AMBER
         "USB" -> C.GREEN
         else -> C.CYAN
+    }
+
+    // ------------------------------------------------------------------ настройки
+
+    private fun settingsDialog() {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+
+        fun toggle(label: String, get: () -> Boolean, set: (Boolean) -> Unit) {
+            val b = shockButton(this, "", C.CYAN) {}
+            fun upd() {
+                b.text = "$label: ${if (get()) "ON" else "OFF"}"
+                b.setTextColor(if (get()) C.CYAN else C.DIM)
+            }
+            b.setOnClickListener {
+                set(!get())
+                upd()
+            }
+            upd()
+            col.addView(b, lp(MATCH, WRAP).apply { topMargin = dp(6) })
+        }
+
+        toggle("THUMBNAILS", { Prefs.thumbs }, { Prefs.thumbs = it })
+        toggle("ANIMATE GIF / WEBP", { Prefs.anim }, { Prefs.anim = it })
+        col.addView(
+            tv("THUMBNAILS ARE SHOWN FOR LOCAL STORAGE ONLY. GIF ANIMATION NEEDS ANDROID 9+.", 10f, C.DIM)
+                .apply { setPadding(0, dp(10), 0, 0) }
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("SETTINGS")
+            .setView(col)
+            .setPositiveButton("OK", null)
+            .setOnDismissListener { fileAdapter.notifyDataSetChanged() }
+            .show()
     }
 
     // ------------------------------------------------------------------ главный экран
@@ -545,7 +592,7 @@ class MainActivity : Activity() {
             onChange = { rebuild() },
             onProgress = { a, b ->
                 prog.text = when {
-                    b == 0 -> "NO WI-FI / LAN CONNECTION"
+                    b == 0 -> "NO LOCAL NETWORK (WI-FI / ETHERNET / HOTSPOT)"
                     a < b -> "SCANNING $a / $b"
                     else -> "SCAN COMPLETE"
                 }
@@ -785,6 +832,13 @@ class MainActivity : Activity() {
         val badge = TextView(c)
         val name = TextView(c)
         val sub = TextView(c)
+        val thumb = ImageView(c)
+
+        fun showThumb(b: android.graphics.Bitmap?) {
+            thumb.visibility = if (b != null) View.VISIBLE else View.GONE
+            badge.visibility = if (b != null) View.GONE else View.VISIBLE
+            if (b != null) thumb.setImageBitmap(b)
+        }
 
         init {
             orientation = LinearLayout.HORIZONTAL
@@ -793,7 +847,15 @@ class MainActivity : Activity() {
             minimumHeight = dp(54)
             badge.mono(11f, C.CYAN, true)
             badge.gravity = Gravity.CENTER
-            addView(badge, LinearLayout.LayoutParams(dp(46), dp(30)))
+            // слот 46x40: бейдж типа файла или миниатюра изображения
+            thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+            thumb.background = box(c, Color.TRANSPARENT, C.LINE)
+            thumb.setPadding(dp(1), dp(1), dp(1), dp(1))
+            thumb.visibility = View.GONE
+            val slot = FrameLayout(c)
+            slot.addView(badge, FrameLayout.LayoutParams(MATCH, dp(30), Gravity.CENTER))
+            slot.addView(thumb, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(slot, LinearLayout.LayoutParams(dp(46), dp(40)))
             val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
             name.mono(14f, C.TEXT)
             name.maxLines = 1
@@ -822,6 +884,8 @@ class MainActivity : Activity() {
                 r.name.setTextColor(C.AMBER)
                 r.sub.text = parentOf(cwd)
                 r.setBackgroundColor(Color.TRANSPARENT)
+                r.thumb.tag = null
+                r.showThumb(null)
                 return r
             }
             val e = entries[pos - (if (up) 1 else 0)]
@@ -834,6 +898,21 @@ class MainActivity : Activity() {
             r.name.setTextColor(if (on) C.CYAN else C.TEXT)
             r.sub.text = if (e.dir) fmtDate(e.mtime) else "${fmtSize(e.size)}   ${fmtDate(e.mtime)}"
             r.setBackgroundColor(if (on) C.SEL else Color.TRANSPARENT)
+
+            // миниатюра: только локальные изображения и только если включено в CFG
+            r.thumb.tag = null
+            r.showThumb(null)
+            if (!e.dir && Prefs.thumbs && fs?.local == true && isImage(e.name)) {
+                val cached = Thumbs.peek(e)
+                r.thumb.tag = e.path
+                if (cached != null) {
+                    r.showThumb(cached)
+                } else {
+                    Thumbs.load(e, { r.thumb.tag == e.path }) { b ->
+                        if (r.thumb.tag == e.path) r.showThumb(b)
+                    }
+                }
+            }
             return r
         }
     }
@@ -956,8 +1035,25 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ открытие файлов
 
+    private fun openViewer(e: Entry) {
+        val f = fs ?: return
+        val imgs = entries.filter { !it.dir && isImage(it.name) }
+        val i = imgs.indexOfFirst { it.path == e.path }
+        if (i < 0) return
+        val v = ImageViewer(this, f, imgs, i) {
+            viewer?.let { frame.removeView(it) }
+            viewer = null
+        }
+        viewer = v
+        frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
     private fun openFile(e: Entry) {
         val f = fs ?: return
+        if (isImage(e.name)) {
+            openViewer(e)
+            return
+        }
         if (f.local) {
             launch(File(e.path))
             return

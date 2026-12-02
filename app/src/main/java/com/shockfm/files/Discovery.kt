@@ -2,12 +2,14 @@ package com.shockfm.files
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentSkipListMap
@@ -22,7 +24,10 @@ class Host(val ip: String) {
 /**
  * Автопоиск в локальной сети: mDNS/NSD (имена сервисов) + быстрый скан /24-подсети
  * по портам 445 (SMB), 21 (FTP), 22 (SFTP), 5005 (WebDAV на Synology).
- * onChange / onProgress вызываются в главном потоке.
+ *
+ * Сканируются ТОЛЬКО локальные сети: Wi-Fi, Ethernet, точка доступа и USB/BT-тетеринг.
+ * Мобильная сеть и VPN пропускаются, без локальной сети скан не запускается вовсе.
+ * Весь подготовительный код работает в фоне; onChange / onProgress вызываются в главном потоке.
  */
 class Discovery(
     private val ctx: Context,
@@ -32,13 +37,14 @@ class Discovery(
     val hosts = ConcurrentHashMap<String, Host>()
 
     private val main = Handler(Looper.getMainLooper())
-    private val pool = Executors.newFixedThreadPool(48)
+    private val pool = Executors.newFixedThreadPool(64)
     @Volatile private var stopped = false
 
     private val nsd = ctx.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val listeners = ArrayList<NsdManager.DiscoveryListener>()
     private val queue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
+    private val stopNsdTask = Runnable { stopNsd() }
 
     private val types = mapOf(
         "_smb._tcp" to Proto.SMB,
@@ -49,33 +55,44 @@ class Discovery(
     private val ports = listOf(Proto.SMB to 445, Proto.FTP to 21, Proto.SFTP to 22, Proto.DAV to 5005)
 
     fun start() {
-        startNsd()
-        main.postDelayed({ stopNsd() }, 20000)
-
-        val ips = subnet()
-        if (ips == null) {
-            main.post { onProgress(0, 0) }
-            return
-        }
-        val total = ips.size
-        val done = AtomicInteger(0)
-        for (ip in ips) {
-            pool.execute {
-                if (!stopped) {
-                    for ((proto, port) in ports) {
-                        if (stopped) break
-                        if (isOpen(ip, port)) add(ip, proto, port, null)
-                    }
-                }
-                val d = done.incrementAndGet()
-                if (d % 8 == 0 || d == total) main.post { if (!stopped) onProgress(d, total) }
+        Thread {
+            val ips = try { targets() } catch (e: Exception) { emptyList() }
+            if (stopped) return@Thread
+            if (ips.isEmpty()) {
+                main.post { if (!stopped) onProgress(0, 0) }
+                return@Thread
             }
-        }
+            main.post {
+                if (!stopped) {
+                    startNsd()
+                    main.postDelayed(stopNsdTask, 20000)
+                }
+            }
+            val total = ips.size
+            val done = AtomicInteger(0)
+            for (ip in ips) {
+                try {
+                    pool.execute {
+                        if (!stopped) {
+                            for ((proto, port) in ports) {
+                                if (stopped) break
+                                if (isOpen(ip, port)) add(ip, proto, port, null)
+                            }
+                        }
+                        val d = done.incrementAndGet()
+                        if (d % 8 == 0 || d == total) main.post { if (!stopped) onProgress(d, total) }
+                    }
+                } catch (e: Exception) {
+                    break // пул остановлен
+                }
+            }
+        }.start()
     }
 
     fun stop() {
         stopped = true
         pool.shutdownNow()
+        main.removeCallbacks(stopNsdTask)
         stopNsd()
     }
 
@@ -87,25 +104,61 @@ class Discovery(
     }
 
     private fun isOpen(ip: String, port: Int): Boolean = try {
-        Socket().use { it.connect(InetSocketAddress(ip, port), 350) }
+        Socket().use { it.connect(InetSocketAddress(ip, port), 300) }
         true
     } catch (e: Exception) {
         false
     }
 
-    private fun subnet(): List<String>? {
+    /** Адреса для проверки: до двух локальных /24-подсетей (например, Wi-Fi и своя точка доступа). */
+    private fun targets(): List<String> {
+        val prefixes = LinkedHashSet<String>()
+        val mine = HashSet<String>()
+
+        fun take(a: Inet4Address) {
+            if (!a.isSiteLocalAddress) return // только 10/8, 172.16/12, 192.168/16
+            val b = a.address
+            prefixes.add("${b[0].toInt() and 255}.${b[1].toInt() and 255}.${b[2].toInt() and 255}.")
+            mine.add(a.hostAddress ?: "")
+        }
+
+        // 1) Wi-Fi и Ethernet, известные ConnectivityManager (мобильную сеть и VPN пропускаем)
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val net = cm.activeNetwork ?: return null
-        val lp = cm.getLinkProperties(net) ?: return null
-        val la = lp.linkAddresses.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress }
-            ?: return null
-        val b = la.address.address
-        val a0 = b[0].toInt() and 255
-        val a1 = b[1].toInt() and 255
-        val a2 = b[2].toInt() and 255
-        val me = "$a0.$a1.$a2.${b[3].toInt() and 255}"
-        val prefix = "$a0.$a1.$a2."
-        return (1..254).map { prefix + it }.filter { it != me }
+        @Suppress("DEPRECATION")
+        for (n in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(n) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            ) continue
+            val lp = cm.getLinkProperties(n) ?: continue
+            for (la in lp.linkAddresses) (la.address as? Inet4Address)?.let { take(it) }
+        }
+
+        // 2) Раздача: точка доступа, USB-модем, Bluetooth-тетеринг (их нет среди «сетей» телефона)
+        try {
+            val ifs = NetworkInterface.getNetworkInterfaces()
+            while (ifs != null && ifs.hasMoreElements()) {
+                val ni = ifs.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                val nm = ni.name.lowercase()
+                val lan = nm.startsWith("wlan") || nm.startsWith("swlan") || nm.startsWith("ap") ||
+                    nm.startsWith("eth") || nm.startsWith("rndis") || nm.startsWith("usb") ||
+                    nm.startsWith("bt-pan")
+                if (!lan) continue
+                for (ia in ni.interfaceAddresses) (ia.address as? Inet4Address)?.let { take(it) }
+            }
+        } catch (e: Exception) { }
+
+        val out = ArrayList<String>()
+        for (p in prefixes.take(2)) {
+            for (i in 1..254) {
+                val ip = p + i
+                if (ip !in mine) out.add(ip)
+            }
+        }
+        return out
     }
 
     // ---------- NSD ----------
@@ -168,6 +221,6 @@ class Discovery(
 
     private fun resolved() {
         synchronized(queue) { resolving = false }
-        pump()
+        if (!stopped) pump()
     }
 }

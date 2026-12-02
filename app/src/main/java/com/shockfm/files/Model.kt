@@ -75,6 +75,21 @@ object Store {
     fun remove(id: String) = save(load().filter { it.id != id })
 }
 
+/** Настройки приложения (экран CFG). */
+object Prefs {
+    private val sp get() = ShockApp.ctx.getSharedPreferences("shock", 0)
+
+    /** миниатюры изображений в списке (только локальные накопители) */
+    var thumbs: Boolean
+        get() = sp.getBoolean("thumbs", true)
+        set(v) { sp.edit().putBoolean("thumbs", v).apply() }
+
+    /** анимация GIF / WebP в просмотрщике */
+    var anim: Boolean
+        get() = sp.getBoolean("anim", true)
+        set(v) { sp.edit().putBoolean("anim", v).apply() }
+}
+
 // ---------- утилиты ----------
 
 fun fmtSize(b: Long): String {
