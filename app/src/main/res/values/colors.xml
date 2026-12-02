@@ -1,0 +1,8 @@
+<resources>
+    <color name="bg">#070B0C</color>
+    <color name="panel">#0E1517</color>
+    <color name="line">#1B3A3E</color>
+    <color name="cyan">#38E0D4</color>
+    <color name="text">#C5DAD7</color>
+    <color name="dim">#6F8C8A</color>
+</resources>

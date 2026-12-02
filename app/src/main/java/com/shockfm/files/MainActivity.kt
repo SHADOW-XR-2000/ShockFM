@@ -1,0 +1,985 @@
+package com.shockfm.files
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.hardware.usb.UsbManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.StatFs
+import android.provider.Settings
+import android.text.InputType
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.MimeTypeMap
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
+
+class MainActivity : Activity() {
+
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+    private val ui = Handler(Looper.getMainLooper())
+
+    // состояние
+    private var fs: Fs? = null
+    private var cwd = ""
+    private var rootPath = ""
+    private var entries: List<Entry> = emptyList()
+    private val sel = LinkedHashSet<String>()
+    private var sort = 0 // 0 имя, 1 размер, 2 дата
+    private var seq = 0
+    private var loading = false
+    private var error: String? = null
+    private var space: Space? = null
+    private val remotes = HashMap<String, Fs>()
+
+    // вью
+    private lateinit var titleTv: TextView
+    private lateinit var statusTv: TextView
+    private lateinit var infoBox: LinearLayout
+    private lateinit var pathTv: TextView
+    private lateinit var spaceTv: TextView
+    private lateinit var spaceBar: SpaceBar
+    private lateinit var msgTv: TextView
+    private lateinit var list: ListView
+    private lateinit var home: ScrollView
+    private lateinit var homeBox: LinearLayout
+    private lateinit var tools: LinearLayout
+    private val fileAdapter = FileAdapter()
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            // тома монтируются с задержкой
+            for (d in longArrayOf(800, 2500, 5000)) {
+                ui.postDelayed({ if (fs == null) buildHome() }, d)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ жизненный цикл
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        window.statusBarColor = C.BG
+        window.navigationBarColor = C.BG
+        File(cacheDir, "open").deleteRecursively()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.BG)
+        }
+
+        // шапка
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+        }
+        titleTv = tv("SHOCK//FILES", 15f, C.CYAN, true)
+        statusTv = tv("", 11f, C.AMBER)
+        head.addView(titleTv, lp(0, WRAP, 1f))
+        head.addView(statusTv)
+        root.addView(head)
+        root.addView(divider())
+
+        // путь + свободное место
+        infoBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        pathTv = tv("", 12f, C.TEXT).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+        }
+        spaceBar = SpaceBar(this)
+        spaceTv = tv("", 10.5f, C.DIM)
+        infoBox.addView(pathTv)
+        infoBox.addView(spaceBar, lp(MATCH, WRAP).apply { topMargin = dp(8) })
+        infoBox.addView(spaceTv, lp(MATCH, WRAP).apply { topMargin = dp(4) })
+        root.addView(infoBox)
+        root.addView(divider())
+
+        msgTv = tv("", 12f, C.RED).apply {
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+        }
+        root.addView(msgTv)
+
+        // список файлов
+        list = ListView(this).apply {
+            divider = null
+            dividerHeight = 0
+            selector = ColorDrawable(Color.TRANSPARENT)
+            cacheColorHint = Color.TRANSPARENT
+            adapter = fileAdapter
+            setOnItemClickListener { _, _, pos, _ -> onRowClick(pos) }
+            setOnItemLongClickListener { _, _, pos, _ ->
+                onRowLong(pos)
+                true
+            }
+        }
+        root.addView(list, lp(MATCH, 0, 1f))
+
+        // главный экран источников
+        homeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(16))
+        }
+        home = ScrollView(this).apply { addView(homeBox) }
+        root.addView(home, lp(MATCH, 0, 1f))
+
+        // панель действий
+        root.addView(divider())
+        tools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        root.addView(tools)
+
+        setContentView(root)
+
+        registerReceiver(receiver, IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        })
+        registerReceiver(receiver, IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addDataScheme("file")
+        })
+
+        render()
+        if (!hasAccess()) askAccess()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (fs == null) buildHome()
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(receiver) } catch (e: Exception) { }
+        val all = remotes.values.toList()
+        Ops.exec.execute { all.forEach { try { it.close() } catch (e: Exception) { } } }
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            sel.isNotEmpty() -> { sel.clear(); render() }
+            fs != null && canUp() -> goUp()
+            fs != null -> toHome()
+            else -> super.onBackPressed()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (fs == null) buildHome()
+    }
+
+    // ------------------------------------------------------------------ доступ к памяти
+
+    private fun hasAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun askAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            AlertDialog.Builder(this)
+                .setTitle("ACCESS REQUIRED")
+                .setMessage("GRANT ALL-FILES ACCESS TO BROWSE STORAGE.")
+                .setPositiveButton("GRANT") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+                        )
+                    } catch (e: Exception) {
+                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    }
+                }
+                .setNegativeButton("LATER", null)
+                .show()
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE), 1
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ хелперы UI
+
+    private fun lp(w: Int, h: Int, wt: Float = 0f) = LinearLayout.LayoutParams(w, h, wt)
+
+    private fun tv(t: String, sp: Float, c: Int, bold: Boolean = false) =
+        TextView(this).apply {
+            text = t
+            mono(sp, c, bold)
+        }
+
+    private fun divider() = View(this).apply {
+        setBackgroundColor(C.LINE)
+        layoutParams = lp(MATCH, dp(1))
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    private fun msg(x: Throwable): String =
+        x.message?.takeIf { it.isNotBlank() } ?: x.javaClass.simpleName
+
+    private fun wrap(v: View) = FrameLayout(this).apply {
+        setPadding(dp(16), dp(8), dp(16), dp(4))
+        addView(v)
+    }
+
+    private fun alert(title: String, text: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show()
+    }
+
+    private fun field(hint: String, value: String, pass: Boolean = false, num: Boolean = false): EditText =
+        EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            mono(13f, C.TEXT)
+            setHintTextColor(C.DIM)
+            inputType = when {
+                pass -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                num -> InputType.TYPE_CLASS_NUMBER
+                else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            setSingleLine()
+            background = box(this@MainActivity, C.PANEL, C.LINE)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+        }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = states(box(this@MainActivity, C.SEL, C.CYAN), box(this@MainActivity, C.PANEL, C.LINE))
+        isClickable = true
+        layoutParams = lp(MATCH, WRAP).apply { topMargin = dp(8) }
+    }
+
+    private fun section(t: String) = tv("// $t", 11f, C.AMBER, true).apply {
+        setPadding(dp(2), dp(16), 0, dp(2))
+    }
+
+    private fun kindColor(k: String) = when (k) {
+        "SD" -> C.AMBER
+        "USB" -> C.GREEN
+        else -> C.CYAN
+    }
+
+    // ------------------------------------------------------------------ главный экран
+
+    private fun buildHome() {
+        homeBox.removeAllViews()
+
+        homeBox.addView(section("STORAGE"))
+        for (v in Volumes.list(this)) homeBox.addView(volCard(v))
+
+        homeBox.addView(section("USB HOST (OTG)"))
+        val usb = Volumes.usb(this)
+        if (usb.isEmpty()) homeBox.addView(tv("NO USB MASS-STORAGE DEVICES ATTACHED", 11f, C.DIM))
+        for (d in usb) homeBox.addView(usbCard(d))
+
+        homeBox.addView(section("NETWORK"))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(shockButton(this, "+ ADD LINK") { editProfile(null) }, lp(0, WRAP, 1f).apply { rightMargin = dp(4) })
+        row.addView(shockButton(this, "SCAN LAN", C.AMBER) { scanDialog() }, lp(0, WRAP, 1f).apply { leftMargin = dp(4) })
+        homeBox.addView(row)
+        val profs = Store.load()
+        if (profs.isEmpty()) {
+            homeBox.addView(tv("NO SAVED LINKS", 11f, C.DIM).apply { setPadding(0, dp(8), 0, 0) })
+        }
+        for (p in profs) homeBox.addView(profCard(p))
+    }
+
+    private fun volCard(v: Vol): View {
+        val c = card()
+        val col = kindColor(v.kind)
+        c.addView(tv("[${v.kind}] ${v.label}", 13f, col, true))
+        c.addView(tv(v.path, 10f, C.DIM))
+        var total = 0L
+        var free = 0L
+        try {
+            val s = StatFs(v.path)
+            total = s.blockCountLong * s.blockSizeLong
+            free = s.availableBytes
+        } catch (e: Exception) { }
+        val bar = SpaceBar(this)
+        if (total > 0) bar.frac = (total - free).toFloat() / total
+        c.addView(bar, lp(MATCH, WRAP).apply { topMargin = dp(8) })
+        c.addView(
+            tv(
+                if (total > 0) "FREE ${fmtSize(free)} / ${fmtSize(total)}" else "FREE: N/A",
+                10.5f, C.TEXT
+            ).apply { setPadding(0, dp(4), 0, 0) }
+        )
+        c.setOnClickListener {
+            if (!hasAccess()) askAccess() else openBrowser(LocalFs(v.label, v.path))
+        }
+        return c
+    }
+
+    private fun usbCard(d: UsbDev): View {
+        val c = card()
+        val col = if (d.optical) C.AMBER else C.GREEN
+        c.addView(tv("[${if (d.optical) "OPTICAL" else "USB"}] ${d.name}", 13f, col, true))
+        c.addView(tv(d.id, 10f, C.DIM))
+        c.addView(
+            tv(
+                if (d.optical) "DISC CONTENT APPEARS IN STORAGE ONLY IF THE SYSTEM MOUNTS IT. TAP FOR INFO."
+                else "APPEARS IN STORAGE ONCE THE SYSTEM MOUNTS IT. TAP FOR INFO.",
+                10f, C.DIM
+            ).apply { setPadding(0, dp(4), 0, 0) }
+        )
+        c.setOnClickListener {
+            alert(
+                "USB DEVICE",
+                "Android itself mounts flash drives and card readers (FAT32/exFAT, often NTFS on newer builds). " +
+                    "A mounted drive shows up under STORAGE after a few seconds.\n\n" +
+                    "Optical drives are mounted only by devices whose kernel supports CD/DVD (sr_mod + iso9660/udf). " +
+                    "If the drive is listed here but not under STORAGE, the system did not mount it."
+            )
+        }
+        return c
+    }
+
+    private fun profCard(p: Profile): View {
+        val c = card()
+        c.addView(tv("[${p.proto.label}${if (p.tls) "S" else ""}] ${p.name}", 13f, C.CYAN, true))
+        val tail = if (p.path.isNotBlank()) "  /${p.path.trim('/')}" else ""
+        c.addView(tv("${p.host}:${p.port}$tail", 10f, C.DIM))
+        c.setOnClickListener {
+            val f = remotes.getOrPut(p.id) { openFs(p) }
+            openBrowser(f)
+        }
+        c.setOnLongClickListener {
+            AlertDialog.Builder(this).setTitle(p.name)
+                .setItems(arrayOf("EDIT", "DELETE")) { _, w ->
+                    if (w == 0) editProfile(p) else {
+                        AlertDialog.Builder(this).setTitle("DELETE LINK")
+                            .setMessage("REMOVE ${p.name}?")
+                            .setPositiveButton("DELETE") { _, _ -> drop(p.id); Store.remove(p.id); buildHome() }
+                            .setNegativeButton("CANCEL", null).show()
+                    }
+                }.show()
+            true
+        }
+        return c
+    }
+
+    private fun drop(id: String) {
+        val f = remotes.remove(id) ?: return
+        Ops.exec.execute { try { f.close() } catch (e: Exception) { } }
+    }
+
+    // ------------------------------------------------------------------ редактор подключения
+
+    private fun editProfile(old: Profile?, preset: Profile? = null) {
+        val base = old ?: preset
+        var cur = base?.proto ?: Proto.SMB
+
+        val nameF = field("NAME", base?.name ?: "")
+        val hostF = field("HOST / IP", base?.host ?: "")
+        val portF = field("PORT", (base?.port ?: cur.port).toString(), num = true)
+        val userF = field("USER (EMPTY = GUEST / ANONYMOUS)", base?.user ?: "")
+        val passF = field("PASSWORD", base?.pass ?: "", pass = true)
+        val pathF = field("", base?.path ?: "")
+        val tlsB = shockButton(this, "HTTPS", C.CYAN) {}
+        tlsB.isSelected = base?.tls ?: false
+        val protoBtns = ArrayList<TextView>()
+
+        fun defPort() = if (cur == Proto.DAV && tlsB.isSelected) 443 else cur.port
+        var lastDef = if (base != null) -1 else defPort()
+
+        fun sync() {
+            val all = Proto.values()
+            protoBtns.forEachIndexed { i, b -> b.isSelected = all[i] == cur }
+            tlsB.visibility = if (cur == Proto.DAV) View.VISIBLE else View.GONE
+            pathF.hint = if (cur == Proto.SMB) "SHARE NAME (REQUIRED)" else "START PATH (OPTIONAL)"
+            val t = portF.text.toString()
+            if (t.isBlank() || t == lastDef.toString()) portF.setText(defPort().toString())
+            lastDef = defPort()
+        }
+
+        tlsB.setOnClickListener {
+            tlsB.isSelected = !tlsB.isSelected
+            sync()
+        }
+
+        val protoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (pr in Proto.values()) {
+            val b = shockButton(this, pr.label) {
+                cur = pr
+                sync()
+            }
+            protoBtns.add(b)
+            protoRow.addView(b, lp(0, WRAP, 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        }
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(4))
+        }
+        for (v in listOf<View>(protoRow, nameF, hostF, portF, userF, passF, pathF, tlsB)) {
+            col.addView(v, lp(MATCH, WRAP).apply { topMargin = dp(6) })
+        }
+        sync()
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (old == null) "NEW LINK" else "EDIT LINK")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setPositiveButton("SAVE", null)
+            .setNegativeButton("CANCEL", null)
+            .create()
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val host = hostF.text.toString().trim()
+            val port = portF.text.toString().toIntOrNull() ?: cur.port
+            if (host.isEmpty()) {
+                toast("HOST REQUIRED")
+                return@setOnClickListener
+            }
+            if (cur == Proto.SMB && pathF.text.toString().isBlank()) {
+                toast("SHARE NAME REQUIRED")
+                return@setOnClickListener
+            }
+            var p = Profile(
+                name = nameF.text.toString().trim().ifEmpty { host },
+                proto = cur,
+                host = host,
+                port = port,
+                user = userF.text.toString().trim(),
+                pass = passF.text.toString(),
+                path = pathF.text.toString().trim(),
+                tls = cur == Proto.DAV && tlsB.isSelected
+            )
+            if (old != null) p = p.copy(id = old.id)
+            Store.put(p)
+            drop(p.id)
+            dlg.dismiss()
+            buildHome()
+        }
+    }
+
+    // ------------------------------------------------------------------ автопоиск сети
+
+    private fun scanDialog() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        val prog = tv("SCANNING...", 11f, C.AMBER)
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(prog)
+        panel.addView(ScrollView(this).apply { addView(listBox) }, lp(MATCH, dp(320)).apply { topMargin = dp(8) })
+
+        var dlg: AlertDialog? = null
+        var disc: Discovery? = null
+
+        fun rebuild() {
+            val d = disc ?: return
+            listBox.removeAllViews()
+            val hs = d.hosts.values.sortedBy { h ->
+                h.ip.split('.').fold(0L) { a, s -> a * 256 + (s.toLongOrNull() ?: 0L) }
+            }
+            if (hs.isEmpty()) listBox.addView(tv("NOTHING FOUND YET", 11f, C.DIM))
+            for (h in hs) {
+                val c = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    background = box(this@MainActivity, C.PANEL, C.LINE)
+                    layoutParams = lp(MATCH, WRAP).apply { bottomMargin = dp(6) }
+                }
+                c.addView(tv(h.ip + (h.name?.let { "  ($it)" } ?: ""), 12f, C.TEXT, true))
+                val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                for ((proto, port) in h.svc) {
+                    chips.addView(
+                        shockButton(this, proto.label, C.CYAN) {
+                            dlg?.dismiss()
+                            editProfile(
+                                null,
+                                Profile(name = h.name ?: h.ip, proto = proto, host = h.ip, port = port)
+                            )
+                        },
+                        lp(0, WRAP, 1f).apply { setMargins(0, dp(6), dp(4), 0) }
+                    )
+                }
+                c.addView(chips)
+                listBox.addView(c)
+            }
+        }
+
+        val d = Discovery(
+            this,
+            onChange = { rebuild() },
+            onProgress = { a, b ->
+                prog.text = when {
+                    b == 0 -> "NO WI-FI / LAN CONNECTION"
+                    a < b -> "SCANNING $a / $b"
+                    else -> "SCAN COMPLETE"
+                }
+            }
+        )
+        disc = d
+        val dg = AlertDialog.Builder(this)
+            .setTitle("LAN SCAN")
+            .setView(panel)
+            .setNegativeButton("CLOSE", null)
+            .setOnDismissListener { d.stop() }
+            .create()
+        dlg = dg
+        dg.show()
+        rebuild()
+        d.start()
+    }
+
+    // ------------------------------------------------------------------ навигация
+
+    private fun openBrowser(f: Fs) {
+        fs = f
+        entries = emptyList()
+        cwd = ""
+        rootPath = ""
+        space = null
+        error = null
+        sel.clear()
+        loading = true
+        val my = ++seq
+        render()
+        Ops.exec.execute {
+            try {
+                val st = f.start()
+                ui.post {
+                    if (my == seq && fs === f) {
+                        rootPath = st
+                        load(st)
+                    }
+                }
+            } catch (x: Exception) {
+                ui.post {
+                    if (fs === f) {
+                        loading = false
+                        error = msg(x)
+                        render()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun load(path: String) {
+        val f = fs ?: return
+        val my = ++seq
+        loading = true
+        error = null
+        sel.clear()
+        render()
+        Ops.exec.execute {
+            var res: List<Entry>? = null
+            var err: String? = null
+            var sp: Space? = null
+            try {
+                res = f.list(path)
+                sp = try { f.space(path) } catch (x: Exception) { null }
+            } catch (x: Exception) {
+                err = msg(x)
+            }
+            ui.post {
+                if (my == seq && fs === f) {
+                    loading = false
+                    if (err != null) {
+                        error = err
+                    } else {
+                        cwd = path
+                        entries = sortList(res ?: emptyList())
+                        space = sp
+                    }
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun canUp(): Boolean {
+        val f = fs ?: return false
+        if (cwd.isEmpty()) return false
+        return if (f.local) cwd.trimEnd('/') != rootPath.trimEnd('/') else cwd.trimEnd('/').isNotEmpty()
+    }
+
+    private fun goUp() = load(parentOf(cwd))
+
+    private fun toHome() {
+        fs = null
+        seq++
+        loading = false
+        error = null
+        sel.clear()
+        render()
+    }
+
+    private fun sortList(l: List<Entry>): List<Entry> = l.sortedWith(Comparator { a, b ->
+        if (a.dir != b.dir) {
+            if (a.dir) -1 else 1
+        } else when (sort) {
+            1 -> b.size.compareTo(a.size)
+            2 -> b.mtime.compareTo(a.mtime)
+            else -> a.name.compareTo(b.name, true)
+        }
+    })
+
+    // ------------------------------------------------------------------ отрисовка
+
+    private fun render() {
+        val browsing = fs != null
+        home.visibility = if (browsing) View.GONE else View.VISIBLE
+        list.visibility = if (browsing) View.VISIBLE else View.GONE
+        infoBox.visibility = if (browsing) View.VISIBLE else View.GONE
+        tools.visibility = if (browsing) View.VISIBLE else View.GONE
+
+        if (!browsing) {
+            statusTv.text = ""
+            msgTv.visibility = View.GONE
+            buildHome()
+            return
+        }
+
+        statusTv.text = when {
+            loading -> "LOADING..."
+            sel.isNotEmpty() -> "SEL ${sel.size}"
+            else -> "${entries.size} OBJ"
+        }
+        pathTv.text = "${fs?.title} > ${cwd.ifEmpty { "..." }}"
+
+        val s = space
+        if (s != null && s.total > 0) {
+            val used = s.total - s.free
+            spaceBar.frac = used.toFloat() / s.total
+            spaceTv.text = "FREE ${fmtSize(s.free)} / ${fmtSize(s.total)}  |  ${(used * 100 / s.total)}% USED"
+        } else {
+            spaceBar.frac = 0f
+            spaceTv.text = "FREE: N/A"
+        }
+
+        val e = error
+        when {
+            e != null -> { msgTv.text = "! $e"; msgTv.setTextColor(C.RED); msgTv.visibility = View.VISIBLE }
+            !loading && entries.isEmpty() && cwd.isNotEmpty() -> {
+                msgTv.text = "[ EMPTY ]"; msgTv.setTextColor(C.DIM); msgTv.visibility = View.VISIBLE
+            }
+            else -> msgTv.visibility = View.GONE
+        }
+
+        fileAdapter.notifyDataSetChanged()
+        buildTools()
+    }
+
+    private fun buildTools() {
+        tools.removeAllViews()
+        fun add(t: String, c: Int = C.CYAN, a: () -> Unit) {
+            tools.addView(
+                shockButton(this, t, c, a),
+                lp(0, WRAP, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+            )
+        }
+        if (sel.isNotEmpty()) {
+            add("COPY") { buffer(false) }
+            add("CUT") { buffer(true) }
+            add("DEL", C.RED) { confirmDelete() }
+            if (sel.size == 1) add("REN") { renameDialog() }
+            add("ALL") { sel.addAll(entries.map { it.path }); render() }
+            add("X", C.AMBER) { sel.clear(); render() }
+        } else {
+            add("NEW") { newDialog() }
+            if (Clip.items.isNotEmpty()) {
+                add((if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
+            }
+            add("SORT:" + arrayOf("NAME", "SIZE", "DATE")[sort]) {
+                sort = (sort + 1) % 3
+                entries = sortList(entries)
+                render()
+            }
+            add("HOME") { toHome() }
+        }
+    }
+
+    // ------------------------------------------------------------------ список
+
+    private fun hasUp() = canUp()
+
+    private fun onRowClick(pos: Int) {
+        val up = hasUp()
+        if (up && pos == 0) {
+            goUp()
+            return
+        }
+        val e = entries.getOrNull(pos - (if (up) 1 else 0)) ?: return
+        when {
+            sel.isNotEmpty() -> toggle(e)
+            e.dir -> load(e.path)
+            else -> openFile(e)
+        }
+    }
+
+    private fun onRowLong(pos: Int) {
+        val up = hasUp()
+        if (up && pos == 0) return
+        val e = entries.getOrNull(pos - (if (up) 1 else 0)) ?: return
+        toggle(e)
+    }
+
+    private fun toggle(e: Entry) {
+        if (!sel.add(e.path)) sel.remove(e.path)
+        render()
+    }
+
+    private fun selected(): List<Entry> = entries.filter { it.path in sel }
+
+    private fun kind(e: Entry): Pair<String, Int> {
+        if (e.dir) return "DIR" to C.AMBER
+        val x = e.name.substringAfterLast('.', "").lowercase()
+        return when (x) {
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "svg" -> "IMG" to C.CYAN
+            "mp4", "mkv", "avi", "mov", "webm", "3gp", "ts" -> "VID" to C.CYAN
+            "mp3", "flac", "ogg", "wav", "m4a", "aac", "opus" -> "AUD" to C.CYAN
+            "zip", "rar", "7z", "tar", "gz", "xz", "bz2" -> "ARC" to C.RED
+            "apk", "xapk", "apks" -> "APK" to C.GREEN
+            "iso", "bin", "cue", "img" -> "ISO" to C.AMBER
+            "txt", "md", "log", "json", "xml", "csv", "pdf", "doc", "docx", "xls", "xlsx", "ini", "cfg" -> "DOC" to C.TEXT
+            "" -> "FIL" to C.DIM
+            else -> x.take(3).uppercase() to C.DIM
+        }
+    }
+
+    private inner class RowV(c: Context) : LinearLayout(c) {
+        val badge = TextView(c)
+        val name = TextView(c)
+        val sub = TextView(c)
+
+        init {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minimumHeight = dp(54)
+            badge.mono(11f, C.CYAN, true)
+            badge.gravity = Gravity.CENTER
+            addView(badge, LinearLayout.LayoutParams(dp(46), dp(30)))
+            val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
+            name.mono(14f, C.TEXT)
+            name.maxLines = 1
+            name.ellipsize = TextUtils.TruncateAt.MIDDLE
+            sub.mono(10.5f, C.DIM)
+            sub.maxLines = 1
+            col.addView(name)
+            col.addView(sub)
+            addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
+        }
+    }
+
+    private inner class FileAdapter : BaseAdapter() {
+        override fun getCount(): Int = if (fs == null) 0 else entries.size + (if (hasUp()) 1 else 0)
+        override fun getItem(position: Int): Any = position
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(pos: Int, v: View?, parent: ViewGroup?): View {
+            val r = (v as? RowV) ?: RowV(this@MainActivity)
+            val up = hasUp()
+            if (up && pos == 0) {
+                r.badge.text = ".."
+                r.badge.setTextColor(C.AMBER)
+                r.badge.background = box(this@MainActivity, Color.TRANSPARENT, alpha(C.AMBER, 150))
+                r.name.text = "[ UP ]"
+                r.name.setTextColor(C.AMBER)
+                r.sub.text = parentOf(cwd)
+                r.setBackgroundColor(Color.TRANSPARENT)
+                return r
+            }
+            val e = entries[pos - (if (up) 1 else 0)]
+            val (tg, col) = kind(e)
+            val on = e.path in sel
+            r.badge.text = tg
+            r.badge.setTextColor(col)
+            r.badge.background = box(this@MainActivity, Color.TRANSPARENT, alpha(col, 150))
+            r.name.text = e.name
+            r.name.setTextColor(if (on) C.CYAN else C.TEXT)
+            r.sub.text = if (e.dir) fmtDate(e.mtime) else "${fmtSize(e.size)}   ${fmtDate(e.mtime)}"
+            r.setBackgroundColor(if (on) C.SEL else Color.TRANSPARENT)
+            return r
+        }
+    }
+
+    // ------------------------------------------------------------------ операции
+
+    private fun runOp(title: String, work: (Progress) -> Unit, after: (Boolean) -> Unit = {}) {
+        val pg = Progress()
+        val body = tv("", 12f, C.TEXT)
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(wrap(body))
+            .setCancelable(false)
+            .setNegativeButton("ABORT", null)
+            .create()
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { pg.cancel = true }
+        val tick = object : Runnable {
+            override fun run() {
+                body.text = "${pg.line}\n${fmtSize(pg.bytes)}  |  ${pg.files} FILES"
+                ui.postDelayed(this, 200)
+            }
+        }
+        ui.post(tick)
+        Ops.exec.execute {
+            var err: String? = null
+            try {
+                work(pg)
+            } catch (x: Cancelled) {
+                err = "ABORTED"
+            } catch (x: Exception) {
+                err = msg(x)
+            }
+            ui.post {
+                ui.removeCallbacks(tick)
+                dlg.dismiss()
+                if (err != null) alert(title, err)
+                after(err == null)
+            }
+        }
+    }
+
+    private fun buffer(cut: Boolean) {
+        val f = fs ?: return
+        val items = selected()
+        Clip.set(f, items, cut)
+        sel.clear()
+        render()
+        toast("${items.size} OBJ IN BUFFER")
+    }
+
+    private fun paste() {
+        val f = fs ?: return
+        val src = Clip.fs ?: return
+        if (cwd.isEmpty()) return
+        val items = Clip.items
+        val cut = Clip.cut
+        val dir = cwd
+        runOp(if (cut) "MOVE" else "COPY", { pg -> Ops.copy(src, items, f, dir, cut, pg) }) { ok ->
+            if (ok && cut) Clip.clear()
+            load(dir)
+        }
+    }
+
+    private fun confirmDelete() {
+        val f = fs ?: return
+        val items = selected()
+        val dir = cwd
+        AlertDialog.Builder(this)
+            .setTitle("PURGE")
+            .setMessage("DELETE ${items.size} OBJECT(S) FROM ${f.title}?\nTHIS CANNOT BE UNDONE.")
+            .setPositiveButton("PURGE") { _, _ ->
+                runOp("PURGE", { pg -> items.forEach { Ops.deleteTree(f, it, pg) } }) { load(dir) }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun renameDialog() {
+        val f = fs ?: return
+        val e = selected().firstOrNull() ?: return
+        val dir = cwd
+        val et = field("NAME", e.name)
+        AlertDialog.Builder(this)
+            .setTitle("RENAME")
+            .setView(wrap(et))
+            .setPositiveButton("OK") { _, _ ->
+                val n = et.text.toString().trim()
+                if (n.isEmpty() || n.contains('/')) {
+                    toast("BAD NAME")
+                } else if (n != e.name) {
+                    runOp("RENAME", { f.rename(e.path, join(parentOf(e.path), n)) }) { load(dir) }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun newDialog() {
+        val f = fs ?: return
+        if (cwd.isEmpty()) return
+        val dir = cwd
+        val et = field("NAME", "")
+        AlertDialog.Builder(this)
+            .setTitle("CREATE")
+            .setView(wrap(et))
+            .setPositiveButton("FOLDER") { _, _ ->
+                val n = et.text.toString().trim()
+                if (n.isEmpty() || n.contains('/')) toast("BAD NAME")
+                else runOp("MKDIR", { f.mkdir(join(dir, n)) }) { load(dir) }
+            }
+            .setNeutralButton("FILE") { _, _ ->
+                val n = et.text.toString().trim()
+                if (n.isEmpty() || n.contains('/')) toast("BAD NAME")
+                else runOp("TOUCH", { f.output(join(dir, n), 0).close() }) { load(dir) }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ открытие файлов
+
+    private fun openFile(e: Entry) {
+        val f = fs ?: return
+        if (f.local) {
+            launch(File(e.path))
+            return
+        }
+        val dir = File(cacheDir, "open").apply { mkdirs() }
+        val out = File(dir, e.name)
+        runOp("FETCH ${e.name}", { pg ->
+            pg.line = e.name
+            f.input(e.path).use { i -> FileOutputStream(out).use { o -> Ops.pump(i, o, pg) } }
+        }) { ok -> if (ok) launch(out) else out.delete() }
+    }
+
+    private fun launch(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fp", file)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+            val i = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, "OPEN"))
+        } catch (x: Exception) {
+            toast("NO HANDLER FOR THIS FILE")
+        }
+    }
+}
