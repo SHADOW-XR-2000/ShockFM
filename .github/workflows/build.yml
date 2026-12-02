@@ -1,0 +1,56 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Если в папку incoming/ положить zip, он распакуется поверх репозитория
+      # (верхняя папка в архиве срезается, .github не трогается), zip удаляется.
+      - name: Unpack incoming archives
+        run: |
+          shopt -s nullglob
+          zips=(incoming/*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            for z in "${zips[@]}"; do
+              tmp=$(mktemp -d)
+              unzip -q -o "$z" -d "$tmp"
+              n=$(ls -A "$tmp" | wc -l)
+              first=$(ls -A "$tmp" | head -n1)
+              if [ "$n" -eq 1 ] && [ -d "$tmp/$first" ]; then src="$tmp/$first"; else src="$tmp"; fi
+              rsync -a --exclude '.github' "$src"/ ./
+              git rm -q -f "$z"
+            done
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add -A
+            git commit -m "unpack archive" || true
+            git push || true
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShockFiles-apk
+          path: app/build/outputs/apk/release/*.apk
