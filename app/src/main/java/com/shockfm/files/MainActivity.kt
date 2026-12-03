@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -74,6 +75,21 @@ class MainActivity : Activity() {
     private lateinit var frame: FrameLayout
     private var viewer: ImageViewer? = null
 
+    // режим выбора файла для другого приложения (GET_CONTENT / PICK)
+    private var pick = false
+    private var pickMulti = false
+    private var pickMimes: List<String> = emptyList()
+
+    private class Stat {
+        @Volatile var files = 0L
+        @Volatile var dirs = 0L
+        @Volatile var bytes = 0L
+        @Volatile var errs = 0
+        @Volatile var done = false
+        @Volatile var cancel = false
+        @Volatile var dim = ""
+    }
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             // тома монтируются с задержкой
@@ -90,6 +106,15 @@ class MainActivity : Activity() {
         window.statusBarColor = C.BG
         window.navigationBarColor = C.BG
         File(cacheDir, "open").deleteRecursively()
+        Ops.exec.execute { sweep() }
+
+        val act = intent?.action
+        pick = act == Intent.ACTION_GET_CONTENT || act == Intent.ACTION_PICK
+        if (pick) {
+            pickMulti = intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+            val arr = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)
+            pickMimes = if (arr != null && arr.isNotEmpty()) arr.toList() else listOfNotNull(intent.type)
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -162,7 +187,7 @@ class MainActivity : Activity() {
         // панель действий
         root.addView(divider())
         tools = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         root.addView(tools)
@@ -182,6 +207,7 @@ class MainActivity : Activity() {
             addDataScheme("file")
         })
 
+        if (pick) titleTv.text = "SELECT FILE" + if (pickMulti) "S" else ""
         render()
         if (!hasAccess()) askAccess()
     }
@@ -330,10 +356,16 @@ class MainActivity : Activity() {
             col.addView(b, lp(MATCH, WRAP).apply { topMargin = dp(6) })
         }
 
+        toggle("ASK APP ON OPEN", { Prefs.askOpen }, { Prefs.askOpen = it })
         toggle("THUMBNAILS", { Prefs.thumbs }, { Prefs.thumbs = it })
         toggle("ANIMATE GIF / WEBP", { Prefs.anim }, { Prefs.anim = it })
         col.addView(
-            tv("THUMBNAILS ARE SHOWN FOR LOCAL STORAGE ONLY. GIF ANIMATION NEEDS ANDROID 9+.", 10f, C.DIM)
+            tv(
+                "ASK APP ON OPEN: OFF = FILES OPEN IN THE DEFAULT APP, ON = ALWAYS SHOW THE APP LIST. " +
+                    "THE OPEN… BUTTON ALWAYS SHOWS IT.\n" +
+                    "THUMBNAILS ARE SHOWN FOR LOCAL STORAGE ONLY. GIF ANIMATION NEEDS ANDROID 9+.",
+                10f, C.DIM
+            )
                 .apply { setPadding(0, dp(10), 0, 0) }
         )
 
@@ -669,7 +701,9 @@ class MainActivity : Activity() {
                         error = err
                     } else {
                         cwd = path
-                        entries = sortList(res ?: emptyList())
+                        entries = sortList((res ?: emptyList()).let { l ->
+                            if (pick) l.filter { it.dir || mimeOk(it.name) } else l
+                        })
                         space = sp
                     }
                     render()
@@ -753,30 +787,61 @@ class MainActivity : Activity() {
 
     private fun buildTools() {
         tools.removeAllViews()
-        fun add(t: String, c: Int = C.CYAN, a: () -> Unit) {
-            tools.addView(
+        fun row(): LinearLayout {
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            tools.addView(r)
+            return r
+        }
+        fun add(r: LinearLayout, t: String, c: Int = C.CYAN, a: () -> Unit) {
+            r.addView(
                 shockButton(this, t, c, a),
                 lp(0, WRAP, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
             )
         }
+        fun sortBtn(r: LinearLayout) = add(r, "SORT:" + arrayOf("NAME", "SIZE", "DATE")[sort]) {
+            sort = (sort + 1) % 3
+            entries = sortList(entries)
+            render()
+        }
+
+        if (pick) {
+            val r = row()
+            add(r, "CANCEL", C.AMBER) {
+                setResult(RESULT_CANCELED)
+                finish()
+            }
+            if (pickMulti) {
+                if (sel.isNotEmpty()) add(r, "DONE ${sel.size}", C.GREEN) { finishPick(selected()) }
+                add(r, "ALL") { sel.addAll(entries.filter { !it.dir }.map { it.path }); render() }
+                if (sel.isNotEmpty()) add(r, "X", C.AMBER) { sel.clear(); render() }
+            }
+            sortBtn(r)
+            add(r, "HOME") { toHome() }
+            return
+        }
+
         if (sel.isNotEmpty()) {
-            add("COPY") { buffer(false) }
-            add("CUT") { buffer(true) }
-            add("DEL", C.RED) { confirmDelete() }
-            if (sel.size == 1) add("REN") { renameDialog() }
-            add("ALL") { sel.addAll(entries.map { it.path }); render() }
-            add("X", C.AMBER) { sel.clear(); render() }
+            val one = selected().singleOrNull()
+            val r1 = row()
+            add(r1, "COPY") { buffer(false) }
+            add(r1, "CUT") { buffer(true) }
+            if (sel.size == 1) add(r1, "REN") { renameDialog() }
+            add(r1, "DEL", C.RED) { confirmDelete() }
+            val r2 = row()
+            add(r2, "SHARE") { shareSel() }
+            // «открыть с помощью…»: всегда показывает выбор приложения
+            if (one != null && !one.dir) add(r2, "OPEN…") { openFile(one, true) }
+            add(r2, "INFO") { propsDialog() }
+            add(r2, "ALL") { sel.addAll(entries.map { it.path }); render() }
+            add(r2, "X", C.AMBER) { sel.clear(); render() }
         } else {
-            add("NEW") { newDialog() }
+            val r = row()
+            add(r, "NEW") { newDialog() }
             if (Clip.items.isNotEmpty()) {
-                add((if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
+                add(r, (if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
             }
-            add("SORT:" + arrayOf("NAME", "SIZE", "DATE")[sort]) {
-                sort = (sort + 1) % 3
-                entries = sortList(entries)
-                render()
-            }
-            add("HOME") { toHome() }
+            sortBtn(r)
+            add(r, "HOME") { toHome() }
         }
     }
 
@@ -791,6 +856,14 @@ class MainActivity : Activity() {
             return
         }
         val e = entries.getOrNull(pos - (if (up) 1 else 0)) ?: return
+        if (pick) {
+            when {
+                e.dir -> load(e.path)
+                pickMulti -> toggle(e)
+                else -> finishPick(listOf(e))
+            }
+            return
+        }
         when {
             sel.isNotEmpty() -> toggle(e)
             e.dir -> load(e.path)
@@ -802,6 +875,10 @@ class MainActivity : Activity() {
         val up = hasUp()
         if (up && pos == 0) return
         val e = entries.getOrNull(pos - (if (up) 1 else 0)) ?: return
+        if (pick) {
+            if (pickMulti && !e.dir) toggle(e)
+            return
+        }
         toggle(e)
     }
 
@@ -1048,14 +1125,15 @@ class MainActivity : Activity() {
         frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
     }
 
-    private fun openFile(e: Entry) {
+    /** ask = true: всегда показать выбор приложения («Открыть с помощью»). */
+    private fun openFile(e: Entry, ask: Boolean = false) {
         val f = fs ?: return
-        if (isImage(e.name)) {
+        if (!ask && isImage(e.name)) {
             openViewer(e)
             return
         }
         if (f.local) {
-            launch(File(e.path))
+            launch(File(e.path), ask)
             return
         }
         val dir = File(cacheDir, "open").apply { mkdirs() }
@@ -1063,19 +1141,238 @@ class MainActivity : Activity() {
         runOp("FETCH ${e.name}", { pg ->
             pg.line = e.name
             f.input(e.path).use { i -> FileOutputStream(out).use { o -> Ops.pump(i, o, pg) } }
-        }) { ok -> if (ok) launch(out) else out.delete() }
+        }) { ok -> if (ok) launch(out, ask) else out.delete() }
     }
 
-    private fun launch(file: File) {
+    /** По умолчанию файл открывается приложением по умолчанию; chooser — если ask или включено в CFG. */
+    private fun launch(file: File, ask: Boolean = false) {
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fp", file)
+        } catch (x: Exception) {
+            toast("CANNOT OPEN THIS FILE")
+            return
+        }
+        val i = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mimeOf(file.name) ?: "*/*")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fp", file)
-            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
-            val i = Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivity(Intent.createChooser(i, "OPEN"))
+            startActivity(if (ask || Prefs.askOpen) Intent.createChooser(i, "OPEN WITH") else i)
         } catch (x: Exception) {
             toast("NO HANDLER FOR THIS FILE")
+        }
+    }
+
+    // ------------------------------------------------------------------ MIME, выбор и «поделиться»
+
+    private fun mimeOf(name: String): String? =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+
+    /** Подходит ли файл под запрошенный другим приложением тип (image/*, video/mp4, ...). */
+    private fun mimeOk(name: String): Boolean {
+        if (pickMimes.isEmpty()) return true
+        val m = mimeOf(name)
+        for (p in pickMimes) {
+            if (p == "*/*" || p == "*") return true
+            if (m == null) continue
+            if (p.endsWith("/*")) {
+                if (m.startsWith(p.dropLast(1))) return true
+            } else if (p.equals(m, true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Локальные файлы — как есть; сетевые сначала скачиваются в кэш (имя файла сохраняется). */
+    private fun materialize(f: Fs, items: List<Entry>, sub: String, pg: Progress): List<File> {
+        val out = ArrayList<File>()
+        for (e in items) {
+            if (e.dir) continue
+            if (f.local) {
+                out.add(File(e.path))
+                continue
+            }
+            val dir = File(File(cacheDir, sub), Integer.toHexString(e.path.hashCode())).apply { mkdirs() }
+            val t = File(dir, e.name)
+            pg.line = e.name
+            try {
+                f.input(e.path).use { i -> FileOutputStream(t).use { o -> Ops.pump(i, o, pg) } }
+            } catch (x: Throwable) {
+                t.delete()
+                throw x
+            }
+            out.add(t)
+        }
+        return out
+    }
+
+    /** Чистит кэш выбранных/отправленных файлов старше часа (их может ещё читать другое приложение). */
+    private fun sweep() {
+        val cut = System.currentTimeMillis() - 3600_000L
+        for (n in arrayOf("share", "pick")) {
+            File(cacheDir, n).listFiles()?.forEach { if (it.lastModified() < cut) it.deleteRecursively() }
+        }
+    }
+
+    private fun finishPick(items: List<Entry>) {
+        val f = fs ?: return
+        if (items.isEmpty()) return
+        if (f.local) {
+            deliverPick(items.filter { !it.dir }.map { File(it.path) })
+            return
+        }
+        val files = ArrayList<File>()
+        runOp("PREPARE", { pg -> files.addAll(materialize(f, items, "pick", pg)) }) { ok ->
+            if (ok) deliverPick(files)
+        }
+    }
+
+    private fun deliverPick(files: List<File>) {
+        if (files.isEmpty()) return
+        val uris = try {
+            files.map { FileProvider.getUriForFile(this, "$packageName.fp", it) }
+        } catch (x: Exception) {
+            toast("CANNOT SHARE THIS FILE")
+            return
+        }
+        val cd = ClipData.newRawUri(files[0].name, uris[0])
+        for (k in 1 until uris.size) cd.addItem(ClipData.Item(uris[k]))
+        val r = Intent()
+            .setData(uris[0])
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        r.clipData = cd
+        setResult(RESULT_OK, r)
+        finish()
+    }
+
+    private fun shareSel() {
+        val f = fs ?: return
+        val all = selected()
+        val items = all.filter { !it.dir }
+        if (items.size < all.size) toast("FOLDERS CANNOT BE SHARED, SKIPPED")
+        if (items.isEmpty()) return
+        if (f.local) {
+            sendFiles(items.map { File(it.path) })
+            return
+        }
+        val files = ArrayList<File>()
+        runOp("PREPARE", { pg -> files.addAll(materialize(f, items, "share", pg)) }) { ok ->
+            if (ok) sendFiles(files)
+        }
+    }
+
+    private fun sendFiles(files: List<File>) {
+        if (files.isEmpty()) return
+        val uris = ArrayList<Uri>()
+        try {
+            for (fl in files) uris.add(FileProvider.getUriForFile(this, "$packageName.fp", fl))
+        } catch (x: Exception) {
+            toast("CANNOT SHARE THIS FILE")
+            return
+        }
+        val mimes = files.map { mimeOf(it.name) ?: "*/*" }
+        val type = when {
+            mimes.distinct().size == 1 -> mimes[0]
+            mimes.map { it.substringBefore('/') }.distinct().size == 1 -> mimes[0].substringBefore('/') + "/*"
+            else -> "*/*"
+        }
+        val i = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uris[0])
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        }
+        i.type = type
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val cd = ClipData.newRawUri("", uris[0])
+        for (k in 1 until uris.size) cd.addItem(ClipData.Item(uris[k]))
+        i.clipData = cd
+        try {
+            startActivity(Intent.createChooser(i, "SHARE"))
+        } catch (x: Exception) {
+            toast("NO APP TO SHARE WITH")
+        }
+    }
+
+    // ------------------------------------------------------------------ свойства
+
+    private fun walk(f: Fs, e: Entry, st: Stat, top: Boolean) {
+        if (st.cancel) return
+        if (e.dir) {
+            if (!top) st.dirs++
+            try {
+                for (c in f.list(e.path)) walk(f, c, st, false)
+            } catch (x: Exception) {
+                st.errs++
+            }
+        } else {
+            st.files++
+            st.bytes += e.size
+        }
+    }
+
+    private fun propsDialog() {
+        val f = fs ?: return
+        val items = selected()
+        if (items.isEmpty()) return
+        val one = items.size == 1
+        val st = Stat()
+        val body = tv("", 12f, C.TEXT)
+
+        fun line(k: String, v: String) = k.padEnd(11) + v + "\n"
+        fun text(): String {
+            val sb = StringBuilder()
+            if (one) {
+                val e = items[0]
+                sb.append(line("NAME", e.name))
+                sb.append(line("PATH", e.path))
+                sb.append(line("SOURCE", f.title))
+                sb.append(line("TYPE", if (e.dir) "FOLDER" else "FILE " + (mimeOf(e.name) ?: "")))
+                if (!e.dir && st.dim.isNotEmpty()) sb.append(line("IMAGE", st.dim))
+                sb.append(line("MODIFIED", fmtDate(e.mtime).ifEmpty { "--" }))
+                if (f.local) {
+                    val fl = File(e.path)
+                    sb.append(line("ACCESS", (if (fl.canRead()) "R" else "-") + (if (fl.canWrite()) "W" else "-")))
+                }
+            } else {
+                sb.append(line("ITEMS", "${items.size} SELECTED"))
+                sb.append(line("SOURCE", f.title))
+                sb.append(line("FOLDER", cwd))
+            }
+            val b = st.bytes
+            sb.append(line("SIZE", fmtSize(b) + (if (b >= 1024) " ($b B)" else "") + (if (!st.done) "  ..." else "")))
+            if (items.any { it.dir }) sb.append(line("CONTAINS", "${st.files} FILES, ${st.dirs} FOLDERS"))
+            if (st.errs > 0) sb.append(line("UNREADABLE", "${st.errs} FOLDERS"))
+            return sb.toString().trimEnd()
+        }
+
+        val tick = object : Runnable {
+            override fun run() {
+                body.text = text()
+                if (!st.done) ui.postDelayed(this, 300)
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("PROPERTIES")
+            .setView(ScrollView(this).apply { addView(wrap(body)) })
+            .setPositiveButton("CLOSE", null)
+            .setOnDismissListener {
+                st.cancel = true
+                ui.removeCallbacks(tick)
+            }
+            .show()
+        ui.post(tick)
+
+        Ops.exec.execute {
+            try {
+                for (e in items) walk(f, e, st, true)
+                if (one && f.local && isImage(items[0].name)) {
+                    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(items[0].path, o)
+                    if (o.outWidth > 0) st.dim = "${o.outWidth}x${o.outHeight}"
+                }
+            } catch (x: Exception) { }
+            st.done = true
+            ui.post { body.text = text() }
         }
     }
 }

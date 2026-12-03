@@ -84,6 +84,11 @@ object Prefs {
         get() = sp.getBoolean("thumbs", true)
         set(v) { sp.edit().putBoolean("thumbs", v).apply() }
 
+    /** false: файл открывается приложением по умолчанию; true: каждый раз выбор «Открыть с помощью» */
+    var askOpen: Boolean
+        get() = sp.getBoolean("askOpen", false)
+        set(v) { sp.edit().putBoolean("askOpen", v).apply() }
+
     /** анимация GIF / WebP в просмотрщике */
     var anim: Boolean
         get() = sp.getBoolean("anim", true)
