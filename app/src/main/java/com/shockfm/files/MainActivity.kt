@@ -56,6 +56,12 @@ class MainActivity : Activity() {
     private var userSort = 0 // сортировка, выбранная кнопкой SORT; «Загрузки» открываются по дате временно
     private lateinit var head: LinearLayout
     private lateinit var headDiv: View
+    private lateinit var mini: MiniPlayer
+    private var screen: PlayerScreen? = null
+
+    /** Куда вернуться, когда закрывается архив: накопитель, папка, корень и сортировка. */
+    private class Back(val fs: Fs, val cwd: String, val root: String, val sort: Int)
+    private var archiveBack: Back? = null
     private var seq = 0
     private var loading = false
     private var error: String? = null
@@ -188,6 +194,9 @@ class MainActivity : Activity() {
         home = ScrollView(this).apply { addView(homeBox) }
         root.addView(home, lp(MATCH, 0, 1f))
 
+        mini = MiniPlayer(this) { openPlayer() }
+        root.addView(mini)
+
         // панель действий
         root.addView(divider())
         tools = LinearLayout(this).apply {
@@ -233,8 +242,10 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             viewer != null -> viewer?.close()
+            screen != null -> screen?.close()
             sel.isNotEmpty() -> { sel.clear(); render() }
             fs != null && canUp() -> goUp()
+            fs is ZipFs && archiveBack != null -> leaveArchive()
             fs != null -> toHome()
             else -> super.onBackPressed()
         }
@@ -361,6 +372,7 @@ class MainActivity : Activity() {
         }
 
         toggle("ASK APP ON OPEN", { Prefs.askOpen }, { Prefs.askOpen = it })
+        toggle("AUDIO PLAYER", { Prefs.player }, { Prefs.player = it })
         toggle("THUMBNAILS", { Prefs.thumbs }, { Prefs.thumbs = it })
         toggle("ANIMATE GIF / WEBP", { Prefs.anim }, { Prefs.anim = it })
         col.addView(
@@ -766,7 +778,10 @@ class MainActivity : Activity() {
     private fun goUp() = if (fs is CategoryFs) load("/") else load(parentOf(cwd))
 
     private fun toHome() {
+        val z = fs as? ZipFs
+        archiveBack = null
         fs = null
+        if (z != null) dropZip(z)
         seq++
         loading = false
         error = null
@@ -873,13 +888,20 @@ class MainActivity : Activity() {
             return
         }
 
+        val ro = fs is ZipFs // архив открыт только для чтения
+        val cat = fs is CategoryFs // в категориях нельзя создавать, вставлять и сжимать: вид отфильтрован
+
         if (sel.isNotEmpty()) {
             val one = selected().singleOrNull()
             val r1 = row()
             add(r1, "COPY") { buffer(false) }
-            add(r1, "CUT") { buffer(true) }
-            if (sel.size == 1) add(r1, "REN") { renameDialog() }
-            add(r1, "DEL", C.RED) { confirmDelete() }
+            if (ro) {
+                add(r1, "EXTRACT", C.GREEN) { extractArchive() }
+            } else {
+                add(r1, "CUT") { buffer(true) }
+                if (sel.size == 1) add(r1, "REN") { renameDialog() }
+                add(r1, "DEL", C.RED) { confirmDelete() }
+            }
             val r2 = row()
             add(r2, "SHARE") { shareSel() }
             // «открыть с помощью…»: всегда показывает выбор приложения
@@ -887,11 +909,26 @@ class MainActivity : Activity() {
             add(r2, "INFO") { propsDialog() }
             add(r2, "ALL") { sel.addAll(entries.map { it.path }); render() }
             add(r2, "X", C.AMBER) { sel.clear(); render() }
+
+            // третий ряд: сжатие, архивы, плеер
+            val extra = ArrayList<Triple<String, Int, () -> Unit>>()
+            if (!ro && !cat) extra.add(Triple("ZIP", C.CYAN, { zipDialog() }))
+            if (!ro && one != null && !one.dir && isArchive(one.name)) {
+                extra.add(Triple("UNZIP", C.GREEN, { unzipHere(one) }))
+                extra.add(Triple("BROWSE", C.CYAN, { openArchive(one) }))
+            }
+            if (selected().any { !it.dir && Cat.AUDIO.has(it.name) }) {
+                extra.add(Triple("PLAY", C.AMBER, { playSelected() }))
+            }
+            if (extra.isNotEmpty()) {
+                val r3 = row()
+                for ((t, c, a) in extra) add(r3, t, c, a)
+            }
         } else {
             val r = row()
-            val cat = fs is CategoryFs // в категориях нельзя создавать и вставлять: вид отфильтрован
-            if (!cat) add(r, "NEW") { newDialog() }
-            if (!cat && Clip.items.isNotEmpty()) {
+            if (ro) add(r, "EXTRACT ALL", C.GREEN) { extractArchive() }
+            if (!cat && !ro) add(r, "NEW") { newDialog() }
+            if (!cat && !ro && Clip.items.isNotEmpty()) {
                 add(r, (if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
             }
             if (cat && cwd == "/") add(r, "REFRESH", C.AMBER) { Scan.invalidate(); load("/") }
@@ -1110,7 +1147,8 @@ class MainActivity : Activity() {
         val cut = Clip.cut
         val dir = cwd
         runOp(if (cut) "MOVE" else "COPY", { pg -> Ops.copy(src, items, f, dir, cut, pg) }) { ok ->
-            if (ok && cut) Clip.clear()
+            if (ok && (cut || src is ZipFs)) Clip.clear()
+            if (src is ZipFs) dropZip(src)
             load(dir)
         }
     }
@@ -1173,6 +1211,184 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ открытие файлов
 
+    // ------------------------------------------------------------------ аудиоплеер
+
+    private fun startPlayback(tracks: List<Player.Track>, i: Int) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
+        Player.play(this, tracks, i)
+    }
+
+    /** Нажатие на аудиофайл: играет вся папка, начиная с него. */
+    private fun playAudio(e: Entry) {
+        val f = fs ?: return
+        val list = entries.filter { !it.dir && Cat.AUDIO.has(it.name) }
+        val i = list.indexOfFirst { it.path == e.path }
+        if (i < 0) return
+        startPlayback(list.map { Player.Track(f, it) }, i)
+    }
+
+    private fun playSelected() {
+        val f = fs ?: return
+        val l = selected().filter { !it.dir && Cat.AUDIO.has(it.name) }
+        if (l.isEmpty()) return
+        sel.clear()
+        render()
+        startPlayback(l.map { Player.Track(f, it) }, 0)
+    }
+
+    private fun openPlayer() {
+        if (screen != null || Player.state == 0) return
+        val s = PlayerScreen(this) {
+            screen?.let { frame.removeView(it) }
+            screen = null
+        }
+        screen = s
+        frame.addView(s, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
+    // ------------------------------------------------------------------ архивы и сжатие
+
+    /** Локальный файл для работы с архивом: свой путь или копия в кэше (для сетевых); second — временная ли она. */
+    private fun localCopy(f: Fs, e: Entry, pg: Progress): Pair<File, Boolean> {
+        if (f.local) return Pair(File(e.path), false)
+        val dir = File(File(cacheDir, "arc"), Integer.toHexString(e.path.hashCode())).apply { mkdirs() }
+        val out = File(dir, e.name)
+        pg.line = e.name
+        try {
+            f.input(e.path).use { i -> FileOutputStream(out).use { o -> Ops.pump(i, o, pg) } }
+        } catch (x: Throwable) {
+            out.delete()
+            throw x
+        }
+        return Pair(out, true)
+    }
+
+    private fun openArchive(e: Entry) {
+        val f = fs ?: return
+        var z: ZipFs? = null
+        runOp("OPEN ${e.name}", { pg ->
+            val (file, temp) = localCopy(f, e, pg)
+            z = try {
+                ZipFs(file, e.name, temp)
+            } catch (x: Throwable) {
+                if (temp) file.delete()
+                throw x
+            }
+        }) { ok ->
+            val zz = z
+            if (ok && zz != null) enterArchive(zz)
+        }
+    }
+
+    private fun enterArchive(z: ZipFs) {
+        val f = fs ?: return
+        archiveBack = Back(f, cwd, rootPath, sort)
+        openBrowser(z)
+    }
+
+    private fun leaveArchive() {
+        val b = archiveBack ?: return
+        val z = fs as? ZipFs
+        archiveBack = null
+        fs = b.fs
+        rootPath = b.root
+        sort = b.sort
+        sel.clear()
+        space = null
+        if (z != null) dropZip(z)
+        load(b.cwd)
+    }
+
+    /** Закрывает архив, если он больше никому не нужен (просмотру, плееру, буферу обмена). */
+    private fun dropZip(z: ZipFs) {
+        if (fs === z || Clip.fs === z || Player.queue.any { it.fs === z }) return
+        Ops.exec.execute { z.close() }
+    }
+
+    /** Из открытого архива: выделенное или всё содержимое — в папку рядом с архивом, названную по нему. */
+    private fun extractArchive() {
+        val z = fs as? ZipFs ?: return
+        val b = archiveBack ?: return
+        val items = if (sel.isNotEmpty()) selected() else z.list("/")
+        val dstFs = b.fs
+        val dstDir = join(b.cwd, z.title.substringBeforeLast('.', z.title))
+        runOp("EXTRACT", { pg ->
+            try { dstFs.mkdir(dstDir) } catch (x: Exception) { }
+            Ops.copy(z, items, dstFs, dstDir, false, pg)
+        }) { ok ->
+            if (ok) toast("EXTRACTED TO $dstDir")
+        }
+    }
+
+    /** Распаковать архив целиком в папку рядом с ним, не открывая его. */
+    private fun unzipHere(e: Entry) {
+        val f = fs ?: return
+        val dir = cwd
+        runOp("UNZIP ${e.name}", { pg ->
+            val (file, temp) = localCopy(f, e, pg)
+            val z = try {
+                ZipFs(file, e.name, temp)
+            } catch (x: Throwable) {
+                if (temp) file.delete()
+                throw x
+            }
+            try {
+                val dst = join(dir, e.name.substringBeforeLast('.', e.name))
+                try { f.mkdir(dst) } catch (x: Exception) { }
+                Ops.copy(z, z.list("/"), f, dst, false, pg)
+            } finally {
+                z.close()
+            }
+        }) { load(dir) }
+    }
+
+    private fun zipDialog() {
+        val f = fs ?: return
+        val items = selected()
+        if (items.isEmpty()) return
+        val dir = cwd
+        val first = items[0]
+        val base = if (items.size == 1) {
+            if (first.dir) first.name else first.name.substringBeforeLast('.', first.name)
+        } else {
+            "archive"
+        }
+        val et = field("NAME", "$base.zip")
+        AlertDialog.Builder(this)
+            .setTitle("COMPRESS TO ZIP")
+            .setView(wrap(et))
+            .setPositiveButton("OK") { _, _ ->
+                var n = et.text.toString().trim()
+                if (n.isEmpty() || n.contains('/')) {
+                    toast("BAD NAME")
+                } else {
+                    if (!n.lowercase().endsWith(".zip")) n += ".zip"
+                    val taken = entries.map { it.name }.toSet()
+                    var name = n
+                    var k = 1
+                    while (name in taken) {
+                        name = n.substringBeforeLast('.') + " ($k).zip"
+                        k++
+                    }
+                    val target = join(dir, name)
+                    runOp("ZIP", { pg ->
+                        val dst = if (f.local) f else f.dup()
+                        try {
+                            Pack.zip(f, items, dst, target, pg)
+                        } finally {
+                            if (dst !== f) dst.close()
+                        }
+                    }) { sel.clear(); load(dir) }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
     private fun openViewer(e: Entry) {
         val f = fs ?: return
         val imgs = entries.filter { !it.dir && isImage(it.name) }
@@ -1189,6 +1405,14 @@ class MainActivity : Activity() {
     /** ask = true: всегда показать выбор приложения («Открыть с помощью»). */
     private fun openFile(e: Entry, ask: Boolean = false) {
         val f = fs ?: return
+        if (!ask && Prefs.player && Cat.AUDIO.has(e.name)) {
+            playAudio(e)
+            return
+        }
+        if (!ask && f !is ZipFs && opensAsArchive(e.name)) {
+            openArchive(e)
+            return
+        }
         if (!ask && isImage(e.name)) {
             openViewer(e)
             return
@@ -1271,7 +1495,7 @@ class MainActivity : Activity() {
     /** Чистит кэш выбранных/отправленных файлов старше часа (их может ещё читать другое приложение). */
     private fun sweep() {
         val cut = System.currentTimeMillis() - 3600_000L
-        for (n in arrayOf("share", "pick")) {
+        for (n in arrayOf("share", "pick", "arc")) {
             File(cacheDir, n).listFiles()?.forEach { if (it.lastModified() < cut) it.deleteRecursively() }
         }
     }
