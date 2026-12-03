@@ -1167,7 +1167,8 @@ class MainActivity : Activity() {
     private fun mimeOf(name: String): String? =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
 
-    /** Подходит ли файл под запрошенный другим приложением тип (image/*, video/mp4, ...). */
+    // Подходит ли файл под тип, запрошенный другим приложением (например, любые изображения или video/mp4).
+    // Внимание: в блочных комментариях Kotlin нельзя писать слэш со звёздочкой, он открывает вложенный комментарий.
     private fun mimeOk(name: String): Boolean {
         if (pickMimes.isEmpty()) return true
         val m = mimeOf(name)
