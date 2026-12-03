@@ -388,6 +388,15 @@ class MainActivity : Activity() {
 
         homeBox.addView(section("QUICK ACCESS"))
         homeBox.addView(downloadsCard())
+        // категории: открывается список папок, где лежат файлы выбранного типа
+        val cats = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (c in Cat.values()) {
+            cats.addView(
+                shockButton(this, c.tab, C.CYAN) { openCategory(c) },
+                lp(0, WRAP, 1f).apply { setMargins(dp(2), dp(8), dp(2), 0) }
+            )
+        }
+        homeBox.addView(cats)
 
         homeBox.addView(section("STORAGE"))
         for (v in Volumes.list(this)) homeBox.addView(volCard(v))
@@ -407,6 +416,14 @@ class MainActivity : Activity() {
             homeBox.addView(tv("NO SAVED LINKS", 11f, C.DIM).apply { setPadding(0, dp(8), 0, 0) })
         }
         for (p in profs) homeBox.addView(profCard(p))
+    }
+
+    private fun openCategory(c: Cat) {
+        if (!hasAccess()) {
+            askAccess()
+            return
+        }
+        openBrowser(CategoryFs(c, Volumes.list(this)), 2)
     }
 
     /** Загрузки: папка Download, сразу отсортированная по дате, сначала новые. */
@@ -742,10 +759,11 @@ class MainActivity : Activity() {
     private fun canUp(): Boolean {
         val f = fs ?: return false
         if (cwd.isEmpty()) return false
+        if (f is CategoryFs) return cwd != "/" // из папки категории — назад к списку папок
         return if (f.local) cwd.trimEnd('/') != rootPath.trimEnd('/') else cwd.trimEnd('/').isNotEmpty()
     }
 
-    private fun goUp() = load(parentOf(cwd))
+    private fun goUp() = if (fs is CategoryFs) load("/") else load(parentOf(cwd))
 
     private fun toHome() {
         fs = null
@@ -756,9 +774,9 @@ class MainActivity : Activity() {
         render()
     }
 
-    // Папки идут первыми при сортировке по имени и размеру; по дате всё смешано, сначала новые.
+    // Сначала папки, потом файлы при любой сортировке; внутри группы порядок по имени, размеру или дате (сначала новые).
     private fun sortList(l: List<Entry>): List<Entry> = l.sortedWith(Comparator { a, b ->
-        if (a.dir != b.dir && sort != 2) {
+        if (a.dir != b.dir) {
             if (a.dir) -1 else 1
         } else when (sort) {
             1 -> b.size.compareTo(a.size)
@@ -871,10 +889,12 @@ class MainActivity : Activity() {
             add(r2, "X", C.AMBER) { sel.clear(); render() }
         } else {
             val r = row()
-            add(r, "NEW") { newDialog() }
-            if (Clip.items.isNotEmpty()) {
+            val cat = fs is CategoryFs // в категориях нельзя создавать и вставлять: вид отфильтрован
+            if (!cat) add(r, "NEW") { newDialog() }
+            if (!cat && Clip.items.isNotEmpty()) {
                 add(r, (if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
             }
+            if (cat && cwd == "/") add(r, "REFRESH", C.AMBER) { Scan.invalidate(); load("/") }
             sortBtn(r)
             add(r, "HOME") { toHome() }
         }
@@ -914,6 +934,7 @@ class MainActivity : Activity() {
             if (pickMulti && !e.dir) toggle(e)
             return
         }
+        if (fs is CategoryFs && cwd == "/") return // папки в списке категории нельзя выделять и удалять
         toggle(e)
     }
 
@@ -994,7 +1015,7 @@ class MainActivity : Activity() {
                 r.badge.background = box(this@MainActivity, Color.TRANSPARENT, alpha(C.AMBER, 150))
                 r.name.text = "[ UP ]"
                 r.name.setTextColor(C.AMBER)
-                r.sub.text = parentOf(cwd)
+                r.sub.text = if (fs is CategoryFs) "FOLDERS" else parentOf(cwd)
                 r.setBackgroundColor(Color.TRANSPARENT)
                 r.thumb.tag = null
                 r.showThumb(null)
@@ -1008,7 +1029,11 @@ class MainActivity : Activity() {
             r.badge.background = box(this@MainActivity, Color.TRANSPARENT, alpha(col, 150))
             r.name.text = e.name
             r.name.setTextColor(if (on) C.CYAN else C.TEXT)
-            r.sub.text = if (e.dir) fmtDate(e.mtime) else "${fmtSize(e.size)}   ${fmtDate(e.mtime)}"
+            r.sub.text = when {
+                e.info.isNotEmpty() -> "${e.info}   ${fmtDate(e.mtime)}"
+                e.dir -> fmtDate(e.mtime)
+                else -> "${fmtSize(e.size)}   ${fmtDate(e.mtime)}"
+            }
             r.setBackgroundColor(if (on) C.SEL else Color.TRANSPARENT)
 
             // миниатюра: только локальные изображения и только если включено в CFG
@@ -1061,6 +1086,7 @@ class MainActivity : Activity() {
             ui.post {
                 ui.removeCallbacks(tick)
                 dlg.dismiss()
+                Scan.invalidate() // файлы изменились: списки категорий надо построить заново
                 if (err != null) alert(title, err)
                 after(err == null)
             }

@@ -8,7 +8,15 @@ import java.util.Locale
 import java.util.UUID
 
 /** size = -1 для папок */
-data class Entry(val name: String, val path: String, val dir: Boolean, val size: Long, val mtime: Long)
+/** info — необязательная подпись для строки списка (например, «123 FILES  4.5 GB» у папки категории) */
+data class Entry(
+    val name: String,
+    val path: String,
+    val dir: Boolean,
+    val size: Long,
+    val mtime: Long,
+    val info: String = ""
+)
 
 data class Space(val total: Long, val free: Long)
 
