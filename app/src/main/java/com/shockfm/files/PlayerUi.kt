@@ -1,7 +1,6 @@
 package com.shockfm.files
 
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -16,10 +15,9 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
-import android.widget.SeekBar
 import android.widget.TextView
 
-private fun fmtTime(ms: Int): String {
+internal fun fmtTime(ms: Int): String {
     val s = Math.max(ms, 0) / 1000
     return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
 }
@@ -134,7 +132,7 @@ class PlayerScreen(private val ctx: Context, private val onClose: () -> Unit) : 
     private val noCover = TextView(ctx)
     private val titleTv = TextView(ctx)
     private val artistTv = TextView(ctx)
-    private val seek = SeekBar(ctx)
+    private val seek = TimeLine(ctx)
     private val posTv = TextView(ctx)
     private val durTv = TextView(ctx)
     private val playB = shockButton(ctx, ">") { Player.toggle() }
@@ -227,23 +225,12 @@ class PlayerScreen(private val ctx: Context, private val onClose: () -> Unit) : 
         col.addView(artistTv)
 
         // перемотка
-        seek.progressTintList = ColorStateList.valueOf(C.CYAN)
-        seek.thumbTintList = ColorStateList.valueOf(C.CYAN)
-        seek.progressBackgroundTintList = ColorStateList.valueOf(C.LINE)
-        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
-                if (fromUser) posTv.text = fmtTime(p)
-            }
-
-            override fun onStartTrackingTouch(sb: SeekBar) {
-                dragging = true
-            }
-
-            override fun onStopTrackingTouch(sb: SeekBar) {
-                dragging = false
-                Player.seek(sb.progress)
-            }
-        })
+        seek.onStart = { dragging = true }
+        seek.onMove = { p -> posTv.text = fmtTime(p) }
+        seek.onStop = { p ->
+            dragging = false
+            Player.seek(p)
+        }
         col.addView(seek, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             setMargins(ctx.dp(10), 0, ctx.dp(10), 0)
         })

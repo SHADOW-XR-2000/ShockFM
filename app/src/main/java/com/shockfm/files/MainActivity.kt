@@ -58,6 +58,7 @@ class MainActivity : Activity() {
     private lateinit var headDiv: View
     private lateinit var mini: MiniPlayer
     private var screen: PlayerScreen? = null
+    private var videoScr: VideoScreen? = null
 
     /** Куда вернуться, когда закрывается архив: накопитель, папка, корень и сортировка. */
     private class Back(val fs: Fs, val cwd: String, val root: String, val sort: Int)
@@ -241,6 +242,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            videoScr != null -> videoScr?.close()
             viewer != null -> viewer?.close()
             screen != null -> screen?.close()
             sel.isNotEmpty() -> { sel.clear(); render() }
@@ -373,6 +375,7 @@ class MainActivity : Activity() {
 
         toggle("ASK APP ON OPEN", { Prefs.askOpen }, { Prefs.askOpen = it })
         toggle("AUDIO PLAYER", { Prefs.player }, { Prefs.player = it })
+        toggle("VIDEO PLAYER", { Prefs.video }, { Prefs.video = it })
         toggle("THUMBNAILS", { Prefs.thumbs }, { Prefs.thumbs = it })
         toggle("ANIMATE GIF / WEBP", { Prefs.anim }, { Prefs.anim = it })
         col.addView(
@@ -1240,6 +1243,57 @@ class MainActivity : Activity() {
         startPlayback(l.map { Player.Track(f, it) }, 0)
     }
 
+    // ------------------------------------------------------------------ видеоплеер
+
+    private fun openVideo(e: Entry) {
+        val f = fs ?: return
+        if (videoScr != null) return
+        if (f.local) {
+            showVideo(e, File(e.path))
+            return
+        }
+        var out: File? = null
+        runOp("FETCH ${e.name}", { pg ->
+            val d = File(File(cacheDir, "vid"), Integer.toHexString(e.path.hashCode())).apply { mkdirs() }
+            val o = File(d, e.name)
+            pg.line = e.name
+            try {
+                f.input(e.path).use { i -> FileOutputStream(o).use { w -> Ops.pump(i, w, pg) } }
+            } catch (x: Throwable) {
+                o.delete()
+                throw x
+            }
+            out = o
+        }) { ok ->
+            val o = out
+            if (ok && o != null) showVideo(e, o)
+        }
+    }
+
+    private fun showVideo(e: Entry, file: File) {
+        if (videoScr != null) return
+        val vids = entries.filter { !it.dir && Cat.VIDEO.has(it.name) }
+        val i = vids.indexOfFirst { it.path == e.path }
+        val v = VideoScreen(
+            this, file, e.name, i > 0, i >= 0 && i < vids.size - 1,
+            { d ->
+                val n = vids.getOrNull(i + d)
+                videoScr?.close()
+                if (n != null) openVideo(n)
+            },
+            {
+                toast("CANNOT PLAY HERE, OPENING EXTERNALLY")
+                launch(file, true)
+            },
+            {
+                videoScr?.let { frame.removeView(it) }
+                videoScr = null
+            }
+        )
+        videoScr = v
+        frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
     private fun openPlayer() {
         if (screen != null || Player.state == 0) return
         val s = PlayerScreen(this) {
@@ -1409,6 +1463,10 @@ class MainActivity : Activity() {
             playAudio(e)
             return
         }
+        if (!ask && Prefs.video && Cat.VIDEO.has(e.name)) {
+            openVideo(e)
+            return
+        }
         if (!ask && f !is ZipFs && opensAsArchive(e.name)) {
             openArchive(e)
             return
@@ -1495,7 +1553,7 @@ class MainActivity : Activity() {
     /** Чистит кэш выбранных/отправленных файлов старше часа (их может ещё читать другое приложение). */
     private fun sweep() {
         val cut = System.currentTimeMillis() - 3600_000L
-        for (n in arrayOf("share", "pick", "arc")) {
+        for (n in arrayOf("share", "pick", "arc", "vid")) {
             File(cacheDir, n).listFiles()?.forEach { if (it.lastModified() < cut) it.deleteRecursively() }
         }
     }

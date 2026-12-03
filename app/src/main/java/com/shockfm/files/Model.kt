@@ -102,6 +102,11 @@ object Prefs {
         get() = sp.getBoolean("player", true)
         set(v) { sp.edit().putBoolean("player", v).apply() }
 
+    /** встроенный видеоплеер; выключен — видео открывается внешним приложением */
+    var video: Boolean
+        get() = sp.getBoolean("video", true)
+        set(v) { sp.edit().putBoolean("video", v).apply() }
+
     /** анимация GIF / WebP в просмотрщике */
     var anim: Boolean
         get() = sp.getBoolean("anim", true)
