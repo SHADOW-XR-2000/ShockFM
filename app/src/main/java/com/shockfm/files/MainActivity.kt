@@ -52,7 +52,10 @@ class MainActivity : Activity() {
     private var rootPath = ""
     private var entries: List<Entry> = emptyList()
     private val sel = LinkedHashSet<String>()
-    private var sort = 0 // 0 имя, 1 размер, 2 дата
+    private var sort = 0 // 0 имя, 1 размер, 2 дата (сначала новые)
+    private var userSort = 0 // сортировка, выбранная кнопкой SORT; «Загрузки» открываются по дате временно
+    private lateinit var head: LinearLayout
+    private lateinit var headDiv: View
     private var seq = 0
     private var loading = false
     private var error: String? = null
@@ -122,7 +125,7 @@ class MainActivity : Activity() {
         }
 
         // шапка
-        val head = LinearLayout(this).apply {
+        head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(10))
@@ -136,7 +139,8 @@ class MainActivity : Activity() {
             lp(WRAP, WRAP).apply { leftMargin = dp(10) }
         )
         root.addView(head)
-        root.addView(divider())
+        headDiv = divider()
+        root.addView(headDiv)
 
         // путь + свободное место
         infoBox = LinearLayout(this).apply {
@@ -382,6 +386,9 @@ class MainActivity : Activity() {
     private fun buildHome() {
         homeBox.removeAllViews()
 
+        homeBox.addView(section("QUICK ACCESS"))
+        homeBox.addView(downloadsCard())
+
         homeBox.addView(section("STORAGE"))
         for (v in Volumes.list(this)) homeBox.addView(volCard(v))
 
@@ -400,6 +407,24 @@ class MainActivity : Activity() {
             homeBox.addView(tv("NO SAVED LINKS", 11f, C.DIM).apply { setPadding(0, dp(8), 0, 0) })
         }
         for (p in profs) homeBox.addView(profCard(p))
+    }
+
+    /** Загрузки: папка Download, сразу отсортированная по дате, сначала новые. */
+    private fun downloadsCard(): View {
+        val c = card()
+        c.addView(tv("[DIR] DOWNLOADS", 13f, C.AMBER, true))
+        c.addView(tv("SORTED BY DATE, NEWEST FIRST", 10f, C.DIM))
+        c.setOnClickListener {
+            if (!hasAccess()) {
+                askAccess()
+                return@setOnClickListener
+            }
+            @Suppress("DEPRECATION")
+            val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!d.exists()) d.mkdirs()
+            openBrowser(LocalFs("DOWNLOADS", d.path), 2)
+        }
+        return c
     }
 
     private fun volCard(v: Vol): View {
@@ -645,8 +670,10 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ навигация
 
-    private fun openBrowser(f: Fs) {
+    /** sortMode: временная сортировка для этого открытия (null — та, что выбрана кнопкой SORT). */
+    private fun openBrowser(f: Fs, sortMode: Int? = null) {
         fs = f
+        sort = sortMode ?: userSort
         entries = emptyList()
         cwd = ""
         rootPath = ""
@@ -729,8 +756,9 @@ class MainActivity : Activity() {
         render()
     }
 
+    // Папки идут первыми при сортировке по имени и размеру; по дате всё смешано, сначала новые.
     private fun sortList(l: List<Entry>): List<Entry> = l.sortedWith(Comparator { a, b ->
-        if (a.dir != b.dir) {
+        if (a.dir != b.dir && sort != 2) {
             if (a.dir) -1 else 1
         } else when (sort) {
             1 -> b.size.compareTo(a.size)
@@ -747,6 +775,10 @@ class MainActivity : Activity() {
         list.visibility = if (browsing) View.VISIBLE else View.GONE
         infoBox.visibility = if (browsing) View.VISIBLE else View.GONE
         tools.visibility = if (browsing) View.VISIBLE else View.GONE
+        // в накопителе или папке шапка скрыта: остаются только путь и объём (в режиме выбора файла шапка нужна)
+        val hideHead = browsing && !pick
+        head.visibility = if (hideHead) View.GONE else View.VISIBLE
+        headDiv.visibility = if (hideHead) View.GONE else View.VISIBLE
 
         if (!browsing) {
             statusTv.text = ""
@@ -755,21 +787,23 @@ class MainActivity : Activity() {
             return
         }
 
-        statusTv.text = when {
+        val status = when {
             loading -> "LOADING..."
             sel.isNotEmpty() -> "SEL ${sel.size}"
             else -> "${entries.size} OBJ"
         }
+        statusTv.text = status
         pathTv.text = "${fs?.title} > ${cwd.ifEmpty { "..." }}"
 
+        // статус живёт в строке объёма, потому что шапка скрыта
         val s = space
         if (s != null && s.total > 0) {
             val used = s.total - s.free
             spaceBar.frac = used.toFloat() / s.total
-            spaceTv.text = "FREE ${fmtSize(s.free)} / ${fmtSize(s.total)}  |  ${(used * 100 / s.total)}% USED"
+            spaceTv.text = "FREE ${fmtSize(s.free)} / ${fmtSize(s.total)}  |  ${(used * 100 / s.total)}% USED  |  $status"
         } else {
             spaceBar.frac = 0f
-            spaceTv.text = "FREE: N/A"
+            spaceTv.text = "FREE: N/A  |  $status"
         }
 
         val e = error
@@ -800,6 +834,7 @@ class MainActivity : Activity() {
         }
         fun sortBtn(r: LinearLayout) = add(r, "SORT:" + arrayOf("NAME", "SIZE", "DATE")[sort]) {
             sort = (sort + 1) % 3
+            userSort = sort
             entries = sortList(entries)
             render()
         }
