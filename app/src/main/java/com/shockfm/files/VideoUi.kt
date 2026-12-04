@@ -2,17 +2,22 @@ package com.shockfm.files
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.VideoView
@@ -20,31 +25,40 @@ import java.io.File
 
 /**
  * Встроенный видеоплеер на весь экран. Файл уже локальный (сетевые и архивные копируются в кэш заранее).
- * Касание экрана показывает и прячет панель управления.
+ * Сначала показывается первый кадр, воспроизведение начинается после нажатия PLAY.
+ * Касание прячет и показывает панель, свайп влево и вправо листает медиафайлы папки.
  */
 class VideoScreen(
     private val act: Activity,
     file: File,
     name: String,
-    hasPrev: Boolean,
-    hasNext: Boolean,
+    private val hasPrev: Boolean,
+    private val hasNext: Boolean,
+    startLandscape: Boolean,
     private val onNav: (Int) -> Unit,
+    private val onDelete: () -> Unit,
     private val onFail: () -> Unit,
     private val onClose: () -> Unit
 ) : FrameLayout(act) {
     private val ui = Handler(Looper.getMainLooper())
     private val video = VideoView(act)
+    private val poster = ImageView(act)
     private val top = LinearLayout(act)
     private val bottom = LinearLayout(act)
     private val line = TimeLine(act)
     private val posTv = TextView(act)
     private val durTv = TextView(act)
-    private val playB = shockButton(act, "||") { toggle() }
+    private val playB = shockButton(act, ">") { toggle() }
+    private val bigPlay = shockButton(act, "> PLAY") { toggle() }
     private var dragging = false
     private var closed = false
     private var shown = true
     private var ready = false
-    private var landscape = false
+    private var started = false
+
+    /** текущая ориентация выбрана вручную (ROT); переносится на следующее видео */
+    var landscape = startLandscape
+        private set
 
     private val tick = object : Runnable {
         override fun run() {
@@ -54,10 +68,42 @@ class VideoScreen(
     }
     private val hide = Runnable { show(false) }
 
+    private val gesture = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            if (!inPanel(e.x, e.y)) show(!shown)
+            return true
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (e1 == null || inPanel(e1.x, e1.y)) return false
+            val dx = e2.x - e1.x
+            if (Math.abs(dx) > act.dp(80) && Math.abs(vx) > Math.abs(vy) && Math.abs(vx) > 400) {
+                if (dx < 0 && hasNext) onNav(1)
+                if (dx > 0 && hasPrev) onNav(-1)
+                return true
+            }
+            return false
+        }
+    })
+
+    private fun hits(v: View, x: Float, y: Float): Boolean =
+        v.visibility == View.VISIBLE && x >= v.left && x <= v.right && y >= v.top && y <= v.bottom
+
+    private fun inPanel(x: Float, y: Float): Boolean = hits(top, x, y) || hits(bottom, x, y) || hits(bigPlay, x, y)
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        gesture.onTouchEvent(e)
+        return super.dispatchTouchEvent(e)
+    }
+
     init {
         setBackgroundColor(Color.BLACK)
         isClickable = true
         keepScreenOn = true
+
+        if (landscape) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
 
         // звук музыки не должен идти поверх видео
         if (Player.state == 2) Player.pause()
@@ -66,28 +112,42 @@ class VideoScreen(
             ready = true
             line.max = video.duration
             durTv.text = fmtTime(video.duration)
-            video.start()
+            try { video.seekTo(1) } catch (x: Exception) { }
             sync()
-            schedule()
         }
         video.setOnCompletionListener {
-            if (hasNext) {
-                onNav(1)
-            } else {
-                sync()
-                show(true)
-            }
+            sync()
+            show(true)
         }
         video.setOnErrorListener { _, _, _ ->
             if (!closed) {
-                close()
+                close(false)
                 onFail()
             }
             true
         }
         addView(video, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
-        video.setOnClickListener { show(!shown) }
-        setOnClickListener { show(!shown) }
+
+        // первый кадр поверх плеера, пока не нажат PLAY
+        poster.scaleType = ImageView.ScaleType.FIT_CENTER
+        poster.setBackgroundColor(Color.BLACK)
+        addView(poster, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        Thread {
+            var bmp: Bitmap? = null
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(file.path)
+                bmp = r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (x: Throwable) {
+            } finally {
+                try { r.release() } catch (x: Throwable) { }
+            }
+            val b = bmp
+            ui.post { if (!closed && !started && b != null) poster.setImageBitmap(b) }
+        }.start()
+
+        bigPlay.textSize = 16f
+        addView(bigPlay, LayoutParams(act.dp(150), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         // верхняя панель
         top.orientation = LinearLayout.HORIZONTAL
@@ -101,11 +161,15 @@ class VideoScreen(
         title.ellipsize = TextUtils.TruncateAt.MIDDLE
         top.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         top.addView(
+            shockButton(act, "DEL", C.RED) { onDelete() },
+            LinearLayout.LayoutParams(act.dp(60), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = act.dp(6) }
+        )
+        top.addView(
             shockButton(act, "ROT") { rotate() },
             LinearLayout.LayoutParams(act.dp(60), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = act.dp(6) }
         )
         top.addView(
-            shockButton(act, "X", C.AMBER) { close() },
+            shockButton(act, "X", C.AMBER) { close(false) },
             LinearLayout.LayoutParams(act.dp(56), ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         addView(top, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
@@ -159,7 +223,16 @@ class VideoScreen(
 
     private fun toggle() {
         if (!ready) return
-        if (video.isPlaying) video.pause() else video.start()
+        if (!started) {
+            started = true
+            poster.visibility = View.GONE
+            bigPlay.visibility = View.GONE
+            video.start()
+        } else if (video.isPlaying) {
+            video.pause()
+        } else {
+            video.start()
+        }
         sync()
         schedule()
     }
@@ -220,13 +293,14 @@ class VideoScreen(
         }
     }
 
-    fun close() {
+    /** keepOrientation: переход к следующему видео, ориентация экрана сохраняется. */
+    fun close(keepOrientation: Boolean) {
         if (closed) return
         closed = true
         ui.removeCallbacksAndMessages(null)
         try { video.stopPlayback() } catch (e: Exception) { }
         immersive(false)
-        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (!keepOrientation) act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         onClose()
     }
 }

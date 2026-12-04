@@ -206,10 +206,13 @@ class ZoomView(ctx: Context) : View(ctx) {
 class ImageViewer(
     private val ctx: Context,
     private val fs: Fs,
-    private val items: List<Entry>,
+    items0: List<Entry>,
     start: Int,
+    private val onVideo: (Entry) -> Unit,
+    private val onDelete: (Entry, () -> Unit) -> Unit,
     private val onClose: () -> Unit
 ) : FrameLayout(ctx) {
+    private val items = ArrayList(items0)
 
     private class Loaded(val bmp: Bitmap?, val anim: Drawable?, val w: Int, val h: Int, val dim: String)
 
@@ -248,6 +251,10 @@ class ImageViewer(
         titleTv.maxLines = 1
         titleTv.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
         topBar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(
+            shockButton(ctx, "DEL", C.RED) { if (idx in items.indices) onDelete(items[idx]) { removeCurrent() } },
+            LinearLayout.LayoutParams(ctx.dp(60), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = ctx.dp(6) }
+        )
         topBar.addView(
             shockButton(ctx, "X", C.AMBER) { close() },
             LinearLayout.LayoutParams(ctx.dp(56), ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -295,7 +302,19 @@ class ImageViewer(
         if (idx > 0) show(idx - 1)
     }
 
+    /** Файл удалён: убрать его из списка и показать соседний. */
+    private fun removeCurrent() {
+        if (closed || idx !in items.indices) return
+        items.removeAt(idx)
+        if (items.isEmpty()) close() else show(Math.min(idx, items.size - 1))
+    }
+
     private fun show(i: Int) {
+        // в ленте встречается видео: просмотрщик уступает место видеоплееру
+        if (!isImage(items[i].name)) {
+            onVideo(items[i])
+            return
+        }
         idx = i
         gen++
         val g = gen

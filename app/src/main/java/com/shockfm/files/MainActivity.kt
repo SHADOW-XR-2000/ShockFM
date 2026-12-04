@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.hardware.usb.UsbManager
@@ -28,6 +29,7 @@ import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -59,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var mini: MiniPlayer
     private var screen: PlayerScreen? = null
     private var videoScr: VideoScreen? = null
+    private var videoLandscape = false
 
     /** Куда вернуться, когда закрывается архив: накопитель, папка, корень и сортировка. */
     private class Back(val fs: Fs, val cwd: String, val root: String, val sort: Int)
@@ -242,7 +245,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
-            videoScr != null -> videoScr?.close()
+            videoScr != null -> videoScr?.close(false)
             viewer != null -> viewer?.close()
             screen != null -> screen?.close()
             sel.isNotEmpty() -> { sel.clear(); render() }
@@ -403,6 +406,7 @@ class MainActivity : Activity() {
 
         homeBox.addView(section("QUICK ACCESS"))
         homeBox.addView(downloadsCard())
+        homeBox.addView(trashCard())
         // категории: открывается список папок, где лежат файлы выбранного типа
         val cats = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (c in Cat.values()) {
@@ -455,6 +459,20 @@ class MainActivity : Activity() {
             val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!d.exists()) d.mkdirs()
             openBrowser(LocalFs("DOWNLOADS", d.path), 2)
+        }
+        return c
+    }
+
+    private fun trashCard(): View {
+        val c = card()
+        c.addView(tv("[DIR] TRASH", 13f, C.RED, true))
+        c.addView(tv("DELETED FILES: RESTORE OR EMPTY", 10f, C.DIM))
+        c.setOnClickListener {
+            if (!hasAccess()) {
+                askAccess()
+                return@setOnClickListener
+            }
+            openBrowser(TrashFs(), 2)
         }
         return c
     }
@@ -774,11 +792,15 @@ class MainActivity : Activity() {
     private fun canUp(): Boolean {
         val f = fs ?: return false
         if (cwd.isEmpty()) return false
-        if (f is CategoryFs) return cwd != "/" // из папки категории — назад к списку папок
+        if (f is CategoryFs || f is TrashFs) return cwd != "/" // из папки — назад к списку
         return if (f.local) cwd.trimEnd('/') != rootPath.trimEnd('/') else cwd.trimEnd('/').isNotEmpty()
     }
 
-    private fun goUp() = if (fs is CategoryFs) load("/") else load(parentOf(cwd))
+    private fun goUp() = when {
+        fs is CategoryFs -> load("/")
+        fs is TrashFs -> load(if (Trash.isTop(cwd)) "/" else parentOf(cwd))
+        else -> load(parentOf(cwd))
+    }
 
     private fun toHome() {
         val z = fs as? ZipFs
@@ -893,6 +915,8 @@ class MainActivity : Activity() {
 
         val ro = fs is ZipFs // архив открыт только для чтения
         val cat = fs is CategoryFs // в категориях нельзя создавать, вставлять и сжимать: вид отфильтрован
+        val trash = fs is TrashFs
+        val virt = cat || trash
 
         if (sel.isNotEmpty()) {
             val one = selected().singleOrNull()
@@ -900,6 +924,9 @@ class MainActivity : Activity() {
             add(r1, "COPY") { buffer(false) }
             if (ro) {
                 add(r1, "EXTRACT", C.GREEN) { extractArchive() }
+            } else if (trash) {
+                add(r1, "RESTORE", C.GREEN) { trashRestore() }
+                add(r1, "DEL", C.RED) { confirmDelete() }
             } else {
                 add(r1, "CUT") { buffer(true) }
                 if (sel.size == 1) add(r1, "REN") { renameDialog() }
@@ -915,7 +942,7 @@ class MainActivity : Activity() {
 
             // третий ряд: сжатие, архивы, плеер
             val extra = ArrayList<Triple<String, Int, () -> Unit>>()
-            if (!ro && !cat) extra.add(Triple("ZIP", C.CYAN, { zipDialog() }))
+            if (!ro && !virt) extra.add(Triple("ZIP", C.CYAN, { zipDialog() }))
             if (!ro && one != null && !one.dir && isArchive(one.name)) {
                 extra.add(Triple("UNZIP", C.GREEN, { unzipHere(one) }))
                 extra.add(Triple("BROWSE", C.CYAN, { openArchive(one) }))
@@ -930,8 +957,9 @@ class MainActivity : Activity() {
         } else {
             val r = row()
             if (ro) add(r, "EXTRACT ALL", C.GREEN) { extractArchive() }
-            if (!cat && !ro) add(r, "NEW") { newDialog() }
-            if (!cat && !ro && Clip.items.isNotEmpty()) {
+            if (trash) add(r, "EMPTY", C.RED) { trashEmpty() }
+            if (!virt && !ro) add(r, "NEW") { newDialog() }
+            if (!virt && !ro && Clip.items.isNotEmpty()) {
                 add(r, (if (Clip.cut) "MOVE " else "PASTE ") + Clip.items.size, C.AMBER) { paste() }
             }
             if (cat && cwd == "/") add(r, "REFRESH", C.AMBER) { Scan.invalidate(); load("/") }
@@ -1157,14 +1185,117 @@ class MainActivity : Activity() {
     }
 
     private fun confirmDelete() {
-        val f = fs ?: return
-        val items = selected()
         val dir = cwd
+        val f = fs ?: return
+        if (f is TrashFs) {
+            trashPurge(selected())
+            return
+        }
+        deleteDialog(selected()) { ok -> if (ok) load(dir) }
+    }
+
+    /**
+     * Удаление: по умолчанию в корзину, флажок включает безвозвратное удаление.
+     * На сетевых накопителях корзины нет, удаляется сразу.
+     */
+    private fun deleteDialog(items: List<Entry>, after: (Boolean) -> Unit) {
+        val f = fs ?: return
+        if (items.isEmpty()) return
+        val canTrash = f.local && f !is TrashFs && items.all { Trash.rootOf(it.path) != null }
+        val msg = TextView(this).apply { mono(12f, C.TEXT) }
+        val perm = CheckBox(this).apply {
+            text = "DELETE PERMANENTLY"
+            mono(12f, C.RED, true)
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(msg)
+        fun upd() {
+            msg.text = if (!canTrash) {
+                "DELETE ${items.size} OBJECT(S) FROM ${f.title}?\nNO TRASH HERE: THIS CANNOT BE UNDONE."
+            } else if (perm.isChecked) {
+                "DELETE ${items.size} OBJECT(S) PERMANENTLY?\nTHIS CANNOT BE UNDONE."
+            } else {
+                "MOVE ${items.size} OBJECT(S) TO TRASH?"
+            }
+        }
+        if (canTrash) {
+            box.addView(perm, lp(MATCH, WRAP).apply { topMargin = dp(10) })
+            perm.setOnCheckedChangeListener { _, _ -> upd() }
+        }
+        upd()
+        AlertDialog.Builder(this)
+            .setTitle("DELETE")
+            .setView(wrap(box))
+            .setPositiveButton("OK") { _, _ ->
+                val toTrash = canTrash && !perm.isChecked
+                runOp(if (toTrash) "TRASH" else "PURGE", { pg ->
+                    for (e in items) {
+                        if (toTrash) {
+                            pg.line = e.name
+                            Trash.move(e.path)
+                            pg.files++
+                        } else {
+                            Ops.deleteTree(f, e, pg)
+                        }
+                    }
+                }) { ok -> after(ok) }
+            }
+            .setNegativeButton("CANCEL") { _, _ -> after(false) }
+            .setOnCancelListener { after(false) }
+            .show()
+    }
+
+    // ------------------------------------------------------------------ корзина
+
+    private fun trashPurge(items: List<Entry>) {
+        val f = fs ?: return
+        if (items.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle("PURGE")
-            .setMessage("DELETE ${items.size} OBJECT(S) FROM ${f.title}?\nTHIS CANNOT BE UNDONE.")
+            .setMessage("DELETE ${items.size} OBJECT(S) PERMANENTLY?\nTHIS CANNOT BE UNDONE.")
             .setPositiveButton("PURGE") { _, _ ->
-                runOp("PURGE", { pg -> items.forEach { Ops.deleteTree(f, it, pg) } }) { load(dir) }
+                val dir = cwd
+                runOp("PURGE", { pg ->
+                    for (e in items) {
+                        if (Trash.canRestore(e.path)) {
+                            pg.line = e.name
+                            Trash.purge(e.path)
+                            pg.files++
+                        } else {
+                            Ops.deleteTree(f, e, pg)
+                        }
+                    }
+                }) { load(dir) }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun trashRestore() {
+        val items = selected().filter { Trash.canRestore(it.path) }
+        if (items.isEmpty()) {
+            toast("SELECT TOP-LEVEL ITEMS TO RESTORE")
+            return
+        }
+        val dir = cwd
+        runOp("RESTORE", { pg ->
+            for (e in items) {
+                pg.line = e.name
+                Trash.restore(e.path)
+                pg.files++
+            }
+        }) { ok ->
+            if (ok) toast("RESTORED ${items.size}")
+            load(dir)
+        }
+    }
+
+    private fun trashEmpty() {
+        AlertDialog.Builder(this)
+            .setTitle("EMPTY TRASH")
+            .setMessage("DELETE EVERYTHING IN TRASH PERMANENTLY?")
+            .setPositiveButton("EMPTY") { _, _ ->
+                runOp("EMPTY", { _ -> Trash.empty() }) { load("/") }
             }
             .setNegativeButton("CANCEL", null)
             .show()
@@ -1266,20 +1397,44 @@ class MainActivity : Activity() {
             out = o
         }) { ok ->
             val o = out
-            if (ok && o != null) showVideo(e, o)
+            if (ok && o != null) {
+                showVideo(e, o)
+            } else {
+                videoLandscape = false
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
+
+    /** Уход с экрана видео: к соседнему файлу ленты (next) или совсем (null). Ориентация сохраняется между видео. */
+    private fun leaveVideo(next: Entry?) {
+        val s = videoScr
+        val keep = next != null && !isImage(next.name)
+        videoLandscape = keep && s?.landscape == true
+        s?.close(keep)
+        if (next != null) {
+            if (isImage(next.name)) openViewer(next) else openVideo(next)
         }
     }
 
     private fun showVideo(e: Entry, file: File) {
         if (videoScr != null) return
-        val vids = entries.filter { !it.dir && Cat.VIDEO.has(it.name) }
-        val i = vids.indexOfFirst { it.path == e.path }
+        val list = mediaList()
+        val i = list.indexOfFirst { it.path == e.path }
+        val land = videoLandscape
+        videoLandscape = false
         val v = VideoScreen(
-            this, file, e.name, i > 0, i >= 0 && i < vids.size - 1,
-            { d ->
-                val n = vids.getOrNull(i + d)
-                videoScr?.close()
-                if (n != null) openVideo(n)
+            this, file, e.name, i > 0, i >= 0 && i < list.size - 1, land,
+            { d -> leaveVideo(list.getOrNull(i + d)) },
+            {
+                deleteDialog(listOf(e)) { ok ->
+                    if (ok) {
+                        entries = entries.filter { it.path != e.path }
+                        load(cwd)
+                        val rest = list.filter { it.path != e.path }
+                        leaveVideo(rest.getOrNull(i) ?: rest.getOrNull(i - 1))
+                    }
+                }
             },
             {
                 toast("CANNOT PLAY HERE, OPENING EXTERNALLY")
@@ -1443,15 +1598,35 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** Лента для листания: изображения и (если включён видеоплеер) видео текущей папки. */
+    private fun mediaList(): List<Entry> =
+        entries.filter { !it.dir && (isImage(it.name) || (Prefs.video && Cat.VIDEO.has(it.name))) }
+
     private fun openViewer(e: Entry) {
         val f = fs ?: return
-        val imgs = entries.filter { !it.dir && isImage(it.name) }
+        val imgs = mediaList()
         val i = imgs.indexOfFirst { it.path == e.path }
         if (i < 0) return
-        val v = ImageViewer(this, f, imgs, i) {
-            viewer?.let { frame.removeView(it) }
-            viewer = null
-        }
+        val v = ImageViewer(
+            this, f, imgs, i,
+            { vid ->
+                viewer?.close()
+                openVideo(vid)
+            },
+            { en, done ->
+                deleteDialog(listOf(en)) { ok ->
+                    if (ok) {
+                        entries = entries.filter { it.path != en.path }
+                        load(cwd)
+                        done()
+                    }
+                }
+            },
+            {
+                viewer?.let { frame.removeView(it) }
+                viewer = null
+            }
+        )
         viewer = v
         frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
     }

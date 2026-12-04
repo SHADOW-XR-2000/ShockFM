@@ -48,7 +48,7 @@ class LocalFs(override val title: String, private val root: String) : Fs {
 
     override fun list(path: String): List<Entry> {
         val arr = File(path).listFiles() ?: throw IOException("ACCESS DENIED")
-        return arr.map {
+        return arr.filter { it.name != Trash.DIR }.map {
             // симлинки показываем как файлы, чтобы рекурсивное удаление не ушло по ссылке
             val link = try { Files.isSymbolicLink(it.toPath()) } catch (e: Exception) { false }
             val dir = !link && it.isDirectory
