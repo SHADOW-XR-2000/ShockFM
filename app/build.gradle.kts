@@ -69,7 +69,11 @@ dependencies {
     implementation("com.github.mwiede:jsch:0.2.20")              // SFTP
     implementation("commons-net:commons-net:3.9.0")              // FTP
     implementation("com.hierynomus:smbj:0.13.0")                 // SMB2/3
-    implementation("com.rapid7.client:dcerpc:0.12.0")            // список шар сервера (SRVSVC)
+    implementation("com.rapid7.client:dcerpc:0.12.0") {          // список шар сервера (SRVSVC)
+        exclude(group = "org.bouncycastle")                      // свой bcprov ниже, иначе дубли классов
+        exclude(group = "com.google.guava")                      // старый guava 18 заменён на актуальный ниже
+    }
+    implementation("com.google.guava:guava:33.0.0-android")
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")     // криптография для smbj
     implementation("com.squareup.okhttp3:okhttp:4.12.0")         // WebDAV (PROPFIND, MKCOL, MOVE)
 }
