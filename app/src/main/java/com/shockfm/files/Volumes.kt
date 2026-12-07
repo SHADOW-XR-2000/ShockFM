@@ -12,7 +12,7 @@ import java.io.File
 /** kind: INT / SD / USB / EXT */
 data class Vol(val label: String, val path: String, val kind: String)
 
-data class UsbDev(val name: String, val id: String, val optical: Boolean)
+data class UsbDev(val name: String, val id: String, val optical: Boolean, val device: android.hardware.usb.UsbDevice)
 
 object Volumes {
 
@@ -78,7 +78,7 @@ object Volumes {
             if (!storage) continue
             val name = d.productName ?: d.deviceName
             if (opticalName.containsMatchIn(name)) optical = true
-            out.add(UsbDev(name, String.format("%04X:%04X", d.vendorId, d.productId), optical))
+            out.add(UsbDev(name, String.format("%04X:%04X", d.vendorId, d.productId), optical, d))
         }
         return out
     }

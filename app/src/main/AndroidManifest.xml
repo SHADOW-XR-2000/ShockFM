@@ -59,6 +59,10 @@
             android:foregroundServiceType="mediaPlayback" />
 
         <receiver
+            android:name=".UsbPermReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".PlayReceiver"
             android:exported="false" />
 

@@ -69,6 +69,7 @@ dependencies {
     implementation("com.github.mwiede:jsch:0.2.20")              // SFTP
     implementation("commons-net:commons-net:3.9.0")              // FTP
     implementation("com.hierynomus:smbj:0.13.0")                 // SMB2/3
+    implementation("com.rapid7.client:dcerpc:0.12.0")            // список шар сервера (SRVSVC)
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")     // криптография для smbj
     implementation("com.squareup.okhttp3:okhttp:4.12.0")         // WebDAV (PROPFIND, MKCOL, MOVE)
 }

@@ -14,6 +14,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -71,6 +72,7 @@ class MainActivity : Activity() {
     private var error: String? = null
     private var space: Space? = null
     private val remotes = HashMap<String, Fs>()
+    private val opticals = HashMap<String, OpticalFs>()
 
     // вью
     private lateinit var titleTv: TextView
@@ -425,6 +427,10 @@ class MainActivity : Activity() {
         if (usb.isEmpty()) homeBox.addView(tv("NO USB MASS-STORAGE DEVICES ATTACHED", 11f, C.DIM))
         for (d in usb) homeBox.addView(usbCard(d))
 
+        homeBox.addView(section("EXTERNAL (OTHER APPS)"))
+        homeBox.addView(shockButton(this, "+ ADD STORAGE FROM ANOTHER APP", C.AMBER) { addExternal() })
+        for (x in Ext.load()) homeBox.addView(extCard(x))
+
         homeBox.addView(section("NETWORK"))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(shockButton(this, "+ ADD LINK") { editProfile(null) }, lp(0, WRAP, 1f).apply { rightMargin = dp(4) })
@@ -459,6 +465,65 @@ class MainActivity : Activity() {
             val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!d.exists()) d.mkdirs()
             openBrowser(LocalFs("DOWNLOADS", d.path), 2)
+        }
+        return c
+    }
+
+    // Накопитель, который предоставляет другое приложение (монтировщик дисков и т. п.), через системный выбор папки.
+    private fun addExternal() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        )
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(i, 7)
+        } catch (x: Exception) {
+            toast("NO STORAGE PICKER ON THIS DEVICE")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 7 || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (x: Exception) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (y: Exception) { }
+        }
+        var name = ""
+        try {
+            val id = DocumentsContract.getTreeDocumentId(uri)
+            contentResolver.query(
+                DocumentsContract.buildDocumentUriUsingTree(uri, id),
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+            )?.use { if (it.moveToFirst()) name = it.getString(0) ?: "" }
+        } catch (x: Exception) { }
+        Ext.add(name.ifBlank { uri.lastPathSegment ?: "EXTERNAL" }, uri.toString())
+        if (fs == null) buildHome()
+    }
+
+    private fun extCard(x: Ext.Item): View {
+        val c = card()
+        c.addView(tv("[EXT] ${x.name}", 13f, C.AMBER, true))
+        c.addView(tv("PROVIDED BY ANOTHER APP", 10f, C.DIM))
+        c.setOnClickListener { openBrowser(SafFs(x.name, Uri.parse(x.uri))) }
+        c.setOnLongClickListener {
+            AlertDialog.Builder(this).setTitle(x.name)
+                .setMessage("REMOVE THIS STORAGE FROM THE LIST?")
+                .setPositiveButton("REMOVE") { _, _ ->
+                    Ext.remove(x.uri)
+                    buildHome()
+                }
+                .setNegativeButton("CANCEL", null)
+                .show()
+            true
         }
         return c
     }
@@ -511,21 +576,47 @@ class MainActivity : Activity() {
         c.addView(tv(d.id, 10f, C.DIM))
         c.addView(
             tv(
-                if (d.optical) "DISC CONTENT APPEARS IN STORAGE ONLY IF THE SYSTEM MOUNTS IT. TAP FOR INFO."
-                else "APPEARS IN STORAGE ONCE THE SYSTEM MOUNTS IT. TAP FOR INFO.",
+                if (d.optical) "TAP TO READ THE DISC DIRECTLY (ISO9660 / JOLIET). LONG PRESS FOR INFO."
+                else "APPEARS IN STORAGE ONCE THE SYSTEM MOUNTS IT. LONG PRESS: READ AS DISC / INFO.",
                 10f, C.DIM
             ).apply { setPadding(0, dp(4), 0, 0) }
         )
         c.setOnClickListener {
-            alert(
-                "USB DEVICE",
-                "Android itself mounts flash drives and card readers (FAT32/exFAT, often NTFS on newer builds). " +
-                    "A mounted drive shows up under STORAGE after a few seconds.\n\n" +
-                    "Optical drives are mounted only by devices whose kernel supports CD/DVD (sr_mod + iso9660/udf). " +
-                    "If the drive is listed here but not under STORAGE, the system did not mount it."
-            )
+            if (d.optical) openOptical(d) else usbInfo()
+        }
+        c.setOnLongClickListener {
+            AlertDialog.Builder(this).setTitle(d.name)
+                .setItems(arrayOf("READ AS OPTICAL DISC", "INFO")) { _, w ->
+                    if (w == 0) openOptical(d) else usbInfo()
+                }
+                .show()
+            true
         }
         return c
+    }
+
+    private fun usbInfo() {
+        alert(
+            "USB DEVICE",
+            "Android itself mounts flash drives and card readers (FAT32/exFAT, often NTFS on newer builds). " +
+                "A mounted drive shows up under STORAGE after a few seconds.\n\n" +
+                "Optical drives are usually not mounted by the system. For them this app has its own reader: " +
+                "tap an OPTICAL card. It reads data discs (CD, DVD) with ISO9660 / Joliet / Rock Ridge. " +
+                "Audio CDs, Blu-ray and UDF-only discs are not supported."
+        )
+    }
+
+    /** Прямое чтение диска: разрешение на USB-устройство, затем виртуальная ФС с содержимым диска. */
+    private fun openOptical(d: UsbDev) {
+        UsbAccess.request(this, d.device) { ok ->
+            if (!ok) {
+                toast("USB PERMISSION DENIED")
+            } else {
+                val f = opticals.getOrPut(d.id) { OpticalFs(d.device, "DISC") }
+                f.close() // диск мог смениться: открываем заново
+                openBrowser(f)
+            }
+        }
     }
 
     private fun profCard(p: Profile): View {
@@ -580,7 +671,7 @@ class MainActivity : Activity() {
             val all = Proto.values()
             protoBtns.forEachIndexed { i, b -> b.isSelected = all[i] == cur }
             tlsB.visibility = if (cur == Proto.DAV) View.VISIBLE else View.GONE
-            pathF.hint = if (cur == Proto.SMB) "SHARE NAME (REQUIRED)" else "START PATH (OPTIONAL)"
+            pathF.hint = if (cur == Proto.SMB) "SHARE NAME (EMPTY = LIST ALL SHARES)" else "START PATH (OPTIONAL)"
             val t = portF.text.toString()
             if (t.isBlank() || t == lastDef.toString()) portF.setText(defPort().toString())
             lastDef = defPort()
@@ -622,10 +713,6 @@ class MainActivity : Activity() {
             val port = portF.text.toString().toIntOrNull() ?: cur.port
             if (host.isEmpty()) {
                 toast("HOST REQUIRED")
-                return@setOnClickListener
-            }
-            if (cur == Proto.SMB && pathF.text.toString().isBlank()) {
-                toast("SHARE NAME REQUIRED")
                 return@setOnClickListener
             }
             var p = Profile(
@@ -804,9 +891,11 @@ class MainActivity : Activity() {
 
     private fun toHome() {
         val z = fs as? ZipFs
+        val od = fs as? OpticalFs
         archiveBack = null
         fs = null
         if (z != null) dropZip(z)
+        if (od != null && Clip.fs !== od) Ops.exec.execute { od.close() }
         seq++
         loading = false
         error = null
@@ -913,7 +1002,8 @@ class MainActivity : Activity() {
             return
         }
 
-        val ro = fs is ZipFs // архив открыт только для чтения
+        val arch = fs is ZipFs // открытый архив
+        val ro = arch || fs is OpticalFs // только для чтения
         val cat = fs is CategoryFs // в категориях нельзя создавать, вставлять и сжимать: вид отфильтрован
         val trash = fs is TrashFs
         val virt = cat || trash
@@ -923,7 +1013,7 @@ class MainActivity : Activity() {
             val r1 = row()
             add(r1, "COPY") { buffer(false) }
             if (ro) {
-                add(r1, "EXTRACT", C.GREEN) { extractArchive() }
+                if (arch) add(r1, "EXTRACT", C.GREEN) { extractArchive() }
             } else if (trash) {
                 add(r1, "RESTORE", C.GREEN) { trashRestore() }
                 add(r1, "DEL", C.RED) { confirmDelete() }
@@ -956,7 +1046,7 @@ class MainActivity : Activity() {
             }
         } else {
             val r = row()
-            if (ro) add(r, "EXTRACT ALL", C.GREEN) { extractArchive() }
+            if (arch) add(r, "EXTRACT ALL", C.GREEN) { extractArchive() }
             if (trash) add(r, "EMPTY", C.RED) { trashEmpty() }
             if (!virt && !ro) add(r, "NEW") { newDialog() }
             if (!virt && !ro && Clip.items.isNotEmpty()) {
